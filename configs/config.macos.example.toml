@@ -4,15 +4,17 @@
 [device]
 name = "Mac-mini-M4"               # unikalna nazwa urządzenia w LAN
 port = 8765                        # wspólny port serwera HTTP
-download_dir = "~/Downloads/LanDrop"
+download_dir = "~/Downloads"       # katalog zapisu (bez osobnego podfolderu LanDrop)
+ask_save_location = false          # true = pytaj gdzie zapisać po każdym odebranym pliku/folderze
+auto_clipboard = true              # true = automatycznie kopiuj odebrany schowek (tekst/obraz)
 auth_token = ""                    # opcjonalny wspólny token (ustaw taki sam na obu komputerach)
 notifications = true
 
 [theme]
-mode = "system"                    # "dark" | "light" | "system"
+mode = "dark"                      # "dark" | "light"
 icon_path = ""                     # ścieżka do własnej ikony SVG/PNG (puste = wbudowana)
 background = "#18181b"
-opacity = 0.85
+opacity = 0.94
 blur = true
 accent = "#3b82f6"
 text = "#f4f4f5"
@@ -24,3 +26,10 @@ font_size = 13
 show_ip = false
 show_open_folder = true
 send_prefix = "Wyślij do:"
+always_on_top = false
+
+[shortcuts]
+enabled = true
+open_drop_zone = "CmdOrCtrl+Shift+D"
+send_clipboard = "CmdOrCtrl+Shift+V"
+send_files = "CmdOrCtrl+Shift+F"

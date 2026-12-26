@@ -27,11 +27,14 @@ case "${OS}/${ARCH}" in
 esac
 
 ARCHIVE="${ASSET}.tar.gz"
+CHECKSUM="${ARCHIVE}.sha256"
 if [ "${VERSION}" = "latest" ]; then
-  DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
+  BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
-  DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARCHIVE}"
+  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
+DOWNLOAD_URL="${BASE_URL}/${ARCHIVE}"
+CHECKSUM_URL="${BASE_URL}/${CHECKSUM}"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -41,15 +44,26 @@ if ! curl -fsSL "${DOWNLOAD_URL}" -o "${TMP_DIR}/${ARCHIVE}"; then
   if command -v gh >/dev/null 2>&1; then
     echo "==> Pobieranie przez curl nie powiodło się, próbuję przez GitHub CLI (gh)..."
     if [ "${VERSION}" = "latest" ]; then
-      gh release download -R "${REPO}" -p "${ARCHIVE}" -D "${TMP_DIR}"
+      gh release download -R "${REPO}" -p "${ARCHIVE}" -p "${CHECKSUM}" -D "${TMP_DIR}"
     else
-      gh release download "${VERSION}" -R "${REPO}" -p "${ARCHIVE}" -D "${TMP_DIR}"
+      gh release download "${VERSION}" -R "${REPO}" -p "${ARCHIVE}" -p "${CHECKSUM}" -D "${TMP_DIR}"
     fi
   else
     echo "Błąd: nie udało się pobrać ${DOWNLOAD_URL}." >&2
     echo "Sprawdź, czy release jest opublikowany (https://github.com/${REPO}/releases)." >&2
     echo "Jeśli repozytorium jest prywatne, zainstaluj i zaloguj 'gh' (gh auth login)." >&2
     exit 1
+  fi
+else
+  curl -fsSL "${CHECKSUM_URL}" -o "${TMP_DIR}/${CHECKSUM}" >/dev/null 2>&1 || true
+fi
+
+if [ -f "${TMP_DIR}/${CHECKSUM}" ]; then
+  echo "==> Weryfikacja sumy kontrolnej SHA-256..."
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd "${TMP_DIR}" && sha256sum -c "${CHECKSUM}")
+  elif command -v shasum >/dev/null 2>&1; then
+    (cd "${TMP_DIR}" && shasum -a 256 -c "${CHECKSUM}")
   fi
 fi
 
@@ -101,6 +115,7 @@ EOF
 elif [ "${OS}" = "Darwin" ]; then
   AGENTS_DIR="${HOME}/Library/LaunchAgents"
   PLIST_FILE="${AGENTS_DIR}/com.landrop.agent.plist"
+  GUI_DOMAIN="gui/$(id -u)"
   mkdir -p "${AGENTS_DIR}"
 
   cat << EOF > "${PLIST_FILE}"
@@ -128,10 +143,13 @@ elif [ "${OS}" = "Darwin" ]; then
 EOF
 
   echo "==> Ładowanie usługi launchd..."
-  launchctl unload "${PLIST_FILE}" >/dev/null 2>&1 || true
-  launchctl load -w "${PLIST_FILE}"
+  launchctl bootout "${GUI_DOMAIN}" "${PLIST_FILE}" >/dev/null 2>&1 || \
+    launchctl unload "${PLIST_FILE}" >/dev/null 2>&1 || true
+  launchctl bootstrap "${GUI_DOMAIN}" "${PLIST_FILE}" >/dev/null 2>&1 || \
+    launchctl load -w "${PLIST_FILE}"
 fi
 
 echo ""
 echo "Gotowe! LanDrop został zainstalowany i uruchomiony w tle."
+echo "Binarka: ${INSTALL_DIR}/landrop"
 echo "Plik konfiguracyjny: ${CONFIG_FILE}"

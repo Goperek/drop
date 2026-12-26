@@ -1,14 +1,20 @@
 mod client;
+mod clipboard;
 mod config;
 mod discovery;
+mod gui;
+mod history;
 mod server;
+mod shortcuts;
 mod tray;
 
+use crate::client::{TransferContext, TransferTracker};
 use crate::config::Config;
 use crate::discovery::{DiscoveryHandle, PeerMap};
+use crate::history::TransferHistory;
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::{RwLock, broadcast, watch};
+use std::sync::{Arc, RwLock};
+use tokio::sync::{broadcast, watch};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -22,6 +28,16 @@ fn init_logging() {
 }
 
 fn main() {
+    // Obsługa subkomend CLI (np. `landrop toggle`, `landrop send-clipboard`, `landrop send-files`)
+    match shortcuts::try_handle_cli_args() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(e) => {
+            eprintln!("Błąd: {e}");
+            std::process::exit(1);
+        }
+    }
+
     init_logging();
     info!("Uruchamianie LanDrop v{}", env!("CARGO_PKG_VERSION"));
 
@@ -47,7 +63,10 @@ fn main() {
 
     let shared_config = Arc::new(RwLock::new(initial_config.clone()));
     let peers: PeerMap = Arc::new(RwLock::new(HashMap::new()));
-    let (ui_tx, _) = broadcast::channel::<()>(32);
+    let history = TransferHistory::load();
+    let tracker = TransferTracker::default();
+    let (ui_tx, _) = broadcast::channel::<()>(64);
+    let (port_tx, port_rx) = watch::channel(initial_config.device.port);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // Uruchomienie mDNS discovery wewnątrz kontekstu Tokio
@@ -62,11 +81,21 @@ fn main() {
         }
     };
 
-    // Uruchomienie serwera HTTP (axum) w tle
+    // Uruchomienie serwera HTTP (axum) w tle z dynamicznym restartem po zmianie portu
     let server_config = shared_config.clone();
+    let server_history = history.clone();
+    let server_ui_tx = ui_tx.clone();
     let server_shutdown_rx = shutdown_rx.clone();
     let server_handle = runtime.spawn(async move {
-        if let Err(e) = server::run_server(server_config, server_shutdown_rx).await {
+        if let Err(e) = server::run_server(
+            server_config,
+            server_history,
+            server_ui_tx,
+            port_rx,
+            server_shutdown_rx,
+        )
+        .await
+        {
             error!("Serwer HTTP zakończył działanie z błędem: {e}");
         }
     });
@@ -79,23 +108,32 @@ fn main() {
         let _ = sig_shutdown_tx.send(true);
     });
 
-    // Główna pętla zasobnika systemowego / paska menu na głównym wątku
-    let tray_result = tray::run_tray(
-        runtime.handle().clone(),
-        shared_config,
-        peers,
-        discovery,
+    let transfer_ctx = TransferContext {
+        config: shared_config,
+        history,
+        tracker,
         ui_tx,
+    };
+
+    // Główna pętla GUI (Drop Zone) + zasobnik + globalne skróty na głównym wątku
+    let gui_result = gui::run_app(
+        runtime.handle().clone(),
+        transfer_ctx,
+        peers,
+        discovery.clone(),
+        port_tx,
         shutdown_tx.clone(),
     );
 
+    // Centralne czyste zamykanie mDNS i serwera HTTP (wykona się nawet przy błędzie GUI)
     let _ = shutdown_tx.send(true);
+    discovery.shutdown();
     runtime.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
     });
 
-    if let Err(e) = tray_result {
-        error!("Błąd zasobnika systemowego: {e}");
+    if let Err(e) = gui_result {
+        error!("Błąd aplikacji GUI/zasobnika: {e}");
         std::process::exit(1);
     }
 

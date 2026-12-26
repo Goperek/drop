@@ -1,20 +1,23 @@
 [package]
 name = "landrop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Lekka, minimalistyczna aplikacja peer-to-peer do przesyłania plików w sieci lokalnej (LAN)"
+description = "Lekka, minimalistyczna aplikacja peer-to-peer do przesyłania plików, folderów i schowka w sieci lokalnej (LAN)"
 license = "MIT"
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
+tokio-util = { version = "0.7", features = ["io", "io-util"] }
 futures-util = "0.3"
 axum = { version = "0.8", features = ["multipart"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "charset", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["stream", "json", "charset"] }
 mdns-sd = "0.23"
 local-ip-address = "0.6"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 notify-rust = "4"
+arboard = { version = "3.7", features = ["image-data"] }
+tar = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
@@ -24,14 +27,23 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 percent-encoding = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 resvg = { version = "0.51", default-features = false }
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+egui_glow = { version = "0.38", features = ["winit"] }
+winit = "0.30"
+glutin = "0.32"
+glutin-winit = "0.5"
+raw-window-handle = "0.6"
+global-hotkey = "0.11"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = "0.4"
+arboard = { version = "3.7", features = ["image-data", "wayland-data-control"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = "0.29"
 muda = "0.22"
-tao = "0.38"
 
 [profile.release]
 opt-level = "s"

@@ -2,9 +2,9 @@ use crate::config::Config;
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo, instance_name_unescaped};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::broadcast;
 use tracing::{debug, error, info, warn};
 
 pub const SERVICE_TYPE: &str = "_landrop._tcp.local.";
@@ -19,6 +19,20 @@ pub struct Peer {
 }
 
 pub type PeerMap = Arc<RwLock<HashMap<String, Peer>>>;
+
+pub fn sorted_peers(peers: &PeerMap) -> Vec<Peer> {
+    let mut list: Vec<Peer> = peers
+        .read()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    list.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.ip.cmp(&b.ip))
+    });
+    list
+}
 
 pub struct DiscoveryHandle {
     daemon: ServiceDaemon,
@@ -65,21 +79,23 @@ impl DiscoveryHandle {
             while let Ok(event) = receiver.recv_async().await {
                 match event {
                     ServiceEvent::ServiceResolved(info) => {
-                        // Pomiń samego siebie po unikalnym ID lub pełnej nazwie instancji.
                         if info.get_property_val_str("id") == Some(self_id.as_str()) {
                             debug!("Pominięto własną usługę mDNS (id={self_id})");
                             continue;
                         }
                         {
-                            let own_fullname = current_fullname.lock().ok().and_then(|g| g.clone());
+                            let own_fullname =
+                                current_fullname.lock().ok().and_then(|g| g.clone());
                             if own_fullname.as_deref() == Some(info.get_fullname()) {
-                                debug!("Pominięto własną usługę mDNS (fullname={})", info.get_fullname());
+                                debug!(
+                                    "Pominięto własną usługę mDNS (fullname={})",
+                                    info.get_fullname()
+                                );
                                 continue;
                             }
                         }
 
-                        let Some(ipv4) = select_best_ipv4(info.get_addresses_v4())
-                        else {
+                        let Some(ipv4) = select_best_ipv4(info.get_addresses_v4()) else {
                             debug!(
                                 "Pominięto usługę {} – brak poprawnego adresu IPv4",
                                 info.get_fullname()
@@ -106,11 +122,13 @@ impl DiscoveryHandle {
                             version,
                         };
 
-                        let changed = {
-                            let mut map = peers.write().await;
-                            let prev = map.insert(peer.fullname.clone(), peer.clone());
-                            prev.as_ref() != Some(&peer)
-                        };
+                        let changed = peers
+                            .write()
+                            .map(|mut map| {
+                                let prev = map.insert(peer.fullname.clone(), peer.clone());
+                                prev.as_ref() != Some(&peer)
+                            })
+                            .unwrap_or(false);
 
                         if changed {
                             info!(
@@ -121,10 +139,7 @@ impl DiscoveryHandle {
                         }
                     }
                     ServiceEvent::ServiceRemoved(_ty, fullname) => {
-                        let removed = {
-                            let mut map = peers.write().await;
-                            map.remove(&fullname)
-                        };
+                        let removed = peers.write().ok().and_then(|mut map| map.remove(&fullname));
                         if let Some(peer) = removed {
                             info!("Urządzenie zniknęło z sieci: {} ({})", peer.name, peer.ip);
                             let _ = ui_tx.send(());
@@ -162,7 +177,8 @@ impl DiscoveryHandle {
         }
 
         let instance_name = sanitize_instance_name(&config.device.name);
-        let host_name = format!("{}.local.", sanitize_host_label(&config.device.name));
+        // Unikalny sufiks zapobiega kolizji z systemowym hostname `.local.` w mDNSResponder/Avahi.
+        let host_name = format!("{}-landrop.local.", sanitize_host_label(&config.device.name));
 
         let local_ipv4 = detect_local_ipv4();
         let ip_str = local_ipv4.map(|ip| ip.to_string()).unwrap_or_default();
@@ -189,7 +205,7 @@ impl DiscoveryHandle {
             .map_err(|e| format!("Błąd rejestracji usługi mDNS: {e}"))?;
 
         if let Ok(mut guard) = self.current_fullname.lock() {
-            *guard = Some(fullname.clone());
+            *guard = Some(fullname);
         }
 
         info!(
@@ -224,7 +240,50 @@ impl DiscoveryHandle {
     }
 }
 
+fn is_virtual_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "utun",
+        "tun",
+        "tap",
+        "tailscale",
+        "wg",
+        "vmnet",
+        "vboxnet",
+        "podman",
+        "lo",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
 fn detect_local_ipv4() -> Option<Ipv4Addr> {
+    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
+        let physical_v4: Vec<Ipv4Addr> = ifaces
+            .iter()
+            .filter(|(name, _)| !is_virtual_interface(name))
+            .filter_map(|(_, ip)| match ip {
+                IpAddr::V4(v4) => Some(*v4),
+                IpAddr::V6(_) => None,
+            })
+            .collect();
+        if let Some(best) = select_best_ipv4(physical_v4) {
+            return Some(best);
+        }
+
+        let all_v4 = ifaces.into_iter().filter_map(|(_, ip)| match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        });
+        if let Some(best) = select_best_ipv4(all_v4) {
+            return Some(best);
+        }
+    }
+
     if let Ok(IpAddr::V4(v4)) = local_ip_address::local_ip()
         && !v4.is_loopback()
         && !v4.is_link_local()
@@ -232,31 +291,37 @@ fn detect_local_ipv4() -> Option<Ipv4Addr> {
         return Some(v4);
     }
 
-    if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
-        let ipv4s = ifaces.into_iter().filter_map(|(_, ip)| match ip {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(_) => None,
-        });
-        return select_best_ipv4(ipv4s);
-    }
-
     None
 }
 
 fn select_best_ipv4<I: IntoIterator<Item = Ipv4Addr>>(ips: I) -> Option<Ipv4Addr> {
-    let mut fallback: Option<Ipv4Addr> = None;
+    let mut best_private: Option<Ipv4Addr> = None;
+    let mut other_non_link: Option<Ipv4Addr> = None;
+    let mut link_local_fallback: Option<Ipv4Addr> = None;
+
     for ip in ips {
         if ip.is_loopback() || ip.is_unspecified() {
             continue;
         }
-        if !ip.is_link_local() {
+        if ip.is_link_local() {
+            if link_local_fallback.is_none() {
+                link_local_fallback = Some(ip);
+            }
+            continue;
+        }
+        let octets = ip.octets();
+        // Preferuj typowe podsieci LAN 192.168.x.x i 10.x.x.x (wyżej niż np. 172.17.x.x Dockera)
+        if octets[0] == 192 && octets[1] == 168 {
             return Some(ip);
         }
-        if fallback.is_none() {
-            fallback = Some(ip);
+        if ip.is_private() && best_private.is_none() {
+            best_private = Some(ip);
+        } else if other_non_link.is_none() {
+            other_non_link = Some(ip);
         }
     }
-    fallback
+
+    best_private.or(other_non_link).or(link_local_fallback)
 }
 
 fn sanitize_instance_name(name: &str) -> String {
@@ -283,7 +348,7 @@ fn sanitize_host_label(name: &str) -> String {
     if trimmed.is_empty() {
         "landrop".to_string()
     } else {
-        trimmed.chars().take(60).collect()
+        trimmed.chars().take(50).collect()
     }
 }
 
@@ -296,9 +361,19 @@ mod tests {
         let ips = vec![
             Ipv4Addr::new(127, 0, 0, 1),
             Ipv4Addr::new(169, 254, 10, 5),
+            Ipv4Addr::new(172, 17, 0, 1),
             Ipv4Addr::new(192, 168, 1, 42),
         ];
         assert_eq!(select_best_ipv4(ips), Some(Ipv4Addr::new(192, 168, 1, 42)));
+    }
+
+    #[test]
+    fn detects_virtual_interfaces() {
+        assert!(is_virtual_interface("docker0"));
+        assert!(is_virtual_interface("utun3"));
+        assert!(is_virtual_interface("tailscale0"));
+        assert!(!is_virtual_interface("en0"));
+        assert!(!is_virtual_interface("wlan0"));
     }
 
     #[test]
