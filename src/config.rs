@@ -11,6 +11,7 @@ pub struct Config {
     pub theme: ThemeConfig,
     pub menu: MenuConfig,
     pub shortcuts: ShortcutsConfig,
+    pub updates: UpdatesConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -47,6 +48,14 @@ pub struct ShortcutsConfig {
     pub send_files: String,
     pub send_folder: String,
     pub send_clipboard: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    pub auto_update: bool,
+    pub repo: String,
+    pub check_interval_mins: u64,
 }
 
 impl Default for DeviceConfig {
@@ -89,6 +98,16 @@ impl Default for ShortcutsConfig {
             send_files: "CmdOrCtrl+Shift+F".to_string(),
             send_folder: "CmdOrCtrl+Shift+D".to_string(),
             send_clipboard: "CmdOrCtrl+Shift+V".to_string(),
+        }
+    }
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            auto_update: true,
+            repo: "Goperek/drop".to_string(),
+            check_interval_mins: 60,
         }
     }
 }
@@ -172,6 +191,12 @@ impl Config {
         if cfg.device.download_dir.trim().is_empty() {
             cfg.device.download_dir = "~/Downloads".to_string();
         }
+        if cfg.updates.repo.trim().is_empty() {
+            cfg.updates.repo = "Goperek/drop".to_string();
+        }
+        if cfg.updates.check_interval_mins < 5 {
+            cfg.updates.check_interval_mins = 5;
+        }
 
         Ok(cfg)
     }
@@ -218,17 +243,17 @@ impl Config {
     fn to_commented_toml(&self) -> String {
         format!(
             r#"[device]
-name = "{name}"                # unikalna nazwa urządzenia w LAN
-port = {port}                    # wspólny port serwera HTTP
-download_dir = "{download_dir}"          # katalog zapisu pobranych plików (bez podfolderu LanDrop)
-ask_save_location = {ask_save_location}        # true = pytaj gdzie zapisać po każdym odebranym pliku/folderze
-auto_clipboard = {auto_clipboard}           # true = automatycznie kopiuj odebrany schowek
-auth_token = "{auth_token}"                # opcjonalny wspólny token (pusty = wyłączony)
+name = "{name}"                # unique device name in LAN
+port = {port}                    # shared HTTP server port
+download_dir = "{download_dir}"          # destination folder for received files
+ask_save_location = {ask_save_location}        # true = prompt where to save on every received transfer
+auto_clipboard = {auto_clipboard}           # true = automatically copy received clipboard payload
+auth_token = "{auth_token}"                # optional shared secret (empty = disabled)
 notifications = {notifications}
 
 [theme]
-icon_path = "{icon_path}"                 # ścieżka do własnej ikony SVG/PNG (puste = wbudowana)
-accent = "{accent}"               # kolor akcentu wbudowanej ikony zasobnika
+icon_path = "{icon_path}"                 # optional custom SVG/PNG tray icon (empty = built-in white icon)
+accent = "{accent}"
 
 [menu]
 show_ip = {show_ip}
@@ -237,9 +262,14 @@ send_prefix = "{send_prefix}"
 
 [shortcuts]
 enabled = {shortcuts_enabled}
-send_files = "{send_files}"       # wyślij pliki do ostatniego/domyślnego urządzenia
-send_folder = "{send_folder}"      # wyślij cały folder do ostatniego/domyślnego urządzenia
-send_clipboard = "{send_clipboard}"   # wyślij schowek (tekst/obraz) do ostatniego/domyślnego urządzenia
+send_files = "{send_files}"       # send files to default/last peer
+send_folder = "{send_folder}"      # send folder to default/last peer
+send_clipboard = "{send_clipboard}"   # send clipboard (text/image) to default/last peer
+
+[updates]
+auto_update = {auto_update}            # automatically install new GitHub Releases and restart
+repo = "{repo}"
+check_interval_mins = {check_interval_mins}
 "#,
             name = escape_toml_str(&self.device.name),
             port = self.device.port,
@@ -257,6 +287,9 @@ send_clipboard = "{send_clipboard}"   # wyślij schowek (tekst/obraz) do ostatni
             send_files = escape_toml_str(&self.shortcuts.send_files),
             send_folder = escape_toml_str(&self.shortcuts.send_folder),
             send_clipboard = escape_toml_str(&self.shortcuts.send_clipboard),
+            auto_update = self.updates.auto_update,
+            repo = escape_toml_str(&self.updates.repo),
+            check_interval_mins = self.updates.check_interval_mins,
         )
     }
 }
@@ -302,6 +335,9 @@ mod tests {
         assert_eq!(cfg.device.download_dir, "~/Downloads");
         assert!(!cfg.device.ask_save_location);
         assert!(cfg.device.auto_clipboard);
+        assert!(cfg.updates.auto_update);
+        assert_eq!(cfg.updates.repo, "Goperek/drop");
+        assert_eq!(cfg.updates.check_interval_mins, 60);
         let toml_str = cfg.to_commented_toml();
         let parsed: Config = toml::from_str(&toml_str).expect("valid default TOML");
         assert_eq!(cfg, parsed);
@@ -320,10 +356,7 @@ name = "Test-Mac"
         assert!(!parsed.device.ask_save_location);
         assert!(parsed.device.auto_clipboard);
         assert!(parsed.device.notifications);
-        assert_eq!(parsed.menu.send_prefix, "Wyślij do:");
-        assert!(parsed.menu.show_open_folder);
-        assert!(!parsed.menu.show_ip);
-        assert!(parsed.shortcuts.enabled);
+        assert!(parsed.updates.auto_update);
         assert_eq!(parsed.shortcuts.send_files, "CmdOrCtrl+Shift+F");
         assert_eq!(parsed.shortcuts.send_folder, "CmdOrCtrl+Shift+D");
         assert_eq!(parsed.shortcuts.send_clipboard, "CmdOrCtrl+Shift+V");

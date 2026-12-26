@@ -1,18 +1,18 @@
-# Przykładowa konfiguracja LanDrop dla Mac mini M4 (macOS ARM64)
-# Skopiuj ten plik do: ~/.config/landrop/config.toml
+# Example LanDrop configuration for macOS (Apple Silicon)
+# Copy to: ~/.config/landrop/config.toml
 
 [device]
-name = "Mac-mini-M4"               # unikalna nazwa urządzenia w LAN
-port = 8765                        # wspólny port serwera HTTP
-download_dir = "~/Downloads"       # katalog zapisu (bez osobnego podfolderu LanDrop)
-ask_save_location = false          # true = pytaj gdzie zapisać po każdym odebranym pliku/folderze
-auto_clipboard = true              # true = automatycznie kopiuj odebrany schowek (tekst/obraz)
-auth_token = ""                    # opcjonalny wspólny token (ustaw taki sam na obu komputerach)
+name = "Mac-mini-M4"               # unique device name in LAN
+port = 8765                        # shared HTTP server port
+download_dir = "~/Downloads"       # destination folder (no extra LanDrop subfolder)
+ask_save_location = false          # true = ask where to save on every incoming file/folder
+auto_clipboard = true              # true = automatically copy received clipboard payload
+auth_token = ""                    # optional shared secret (must match on both peers)
 notifications = true
 
 [theme]
-icon_path = ""                     # ścieżka do własnej ikony SVG/PNG (puste = wbudowana)
-accent = "#ffffff"                 # kolor wbudowanej ikony zasobnika (biała = natywny styl paska menu)
+icon_path = ""                     # optional custom SVG/PNG tray icon (empty = built-in white glyph)
+accent = "#ffffff"
 
 [menu]
 show_ip = false
@@ -24,3 +24,8 @@ enabled = true
 send_files = "CmdOrCtrl+Shift+F"
 send_folder = "CmdOrCtrl+Shift+D"
 send_clipboard = "CmdOrCtrl+Shift+V"
+
+[updates]
+auto_update = true                 # automatically install new GitHub Releases and restart
+repo = "Goperek/drop"
+check_interval_mins = 60

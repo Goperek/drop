@@ -1,3 +1,4 @@
+mod autostart;
 mod client;
 mod clipboard;
 mod config;
@@ -6,12 +7,14 @@ mod history;
 mod server;
 mod shortcuts;
 mod tray;
+mod updater;
 
 use crate::client::{TransferContext, TransferTracker};
 use crate::config::Config;
 use crate::discovery::{DiscoveryHandle, PeerMap};
 use crate::history::TransferHistory;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info};
@@ -67,6 +70,7 @@ fn main() {
     let (ui_tx, _) = broadcast::channel::<()>(64);
     let (port_tx, port_rx) = watch::channel(initial_config.device.port);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let restart_flag = Arc::new(AtomicBool::new(false));
 
     // Uruchomienie mDNS discovery wewnątrz kontekstu Tokio
     let discovery = {
@@ -99,6 +103,14 @@ fn main() {
         }
     });
 
+    // Automatyczne sprawdzanie i instalowanie aktualizacji z GitHub Releases w tle
+    updater::spawn_background_updater(
+        runtime.handle(),
+        shared_config.clone(),
+        restart_flag.clone(),
+        shutdown_tx.clone(),
+    );
+
     // Obsługa sygnałów systemowych (Ctrl+C / SIGTERM), aby czysto wyrejestrować mDNS
     let sig_shutdown_tx = shutdown_tx.clone();
     runtime.spawn(async move {
@@ -114,13 +126,14 @@ fn main() {
         ui_tx,
     };
 
-    // Główna pętla zasobnika systemowego / paska menu na głównym wątku (bez osobnych okien)
+    // Główna pętla zasobnika systemowego / paska menu na głównym wątku
     let tray_result = tray::run_tray(
         runtime.handle().clone(),
         transfer_ctx,
         peers,
         discovery.clone(),
         port_tx,
+        restart_flag.clone(),
         shutdown_tx.clone(),
     );
 
@@ -129,6 +142,11 @@ fn main() {
     runtime.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
     });
+
+    if restart_flag.load(Ordering::SeqCst) {
+        drop(runtime);
+        updater::relaunch_self();
+    }
 
     if let Err(e) = tray_result {
         error!("Błąd zasobnika systemowego: {e}");

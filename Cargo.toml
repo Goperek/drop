@@ -1,8 +1,8 @@
 [package]
 name = "landrop"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "Lekka, minimalistyczna aplikacja peer-to-peer do przesyłania plików, folderów i schowka w sieci lokalnej (LAN)"
+description = "Minimalist, lightweight peer-to-peer LAN file, folder, and clipboard transfer app"
 license = "MIT"
 
 [dependencies]
@@ -10,13 +10,15 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "
 tokio-util = { version = "0.7", features = ["io", "io-util"] }
 futures-util = "0.3"
 axum = { version = "0.8", features = ["multipart"] }
-reqwest = { version = "0.13", default-features = false, features = ["stream", "json", "charset"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "charset"] }
 mdns-sd = "0.23"
 local-ip-address = "0.6"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 notify-rust = "4"
 arboard = { version = "3.7", features = ["image-data"] }
 tar = "0.4"
+flate2 = "1"
+sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

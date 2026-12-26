@@ -94,7 +94,7 @@ PartOf=graphical-session.target
 
 [Service]
 ExecStart=%h/.local/bin/landrop
-Restart=on-failure
+Restart=always
 RestartSec=3
 Environment=RUST_LOG=landrop=info
 
