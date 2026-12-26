@@ -1,0 +1,126 @@
+mod client;
+mod config;
+mod discovery;
+mod server;
+mod tray;
+
+use crate::config::Config;
+use crate::discovery::{DiscoveryHandle, PeerMap};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{RwLock, broadcast, watch};
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+
+fn init_logging() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("landrop=info,warn"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+}
+
+fn main() {
+    init_logging();
+    info!("Uruchamianie LanDrop v{}", env!("CARGO_PKG_VERSION"));
+
+    let initial_config = match Config::load_or_create() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            error!("Błąd ładowania konfiguracji: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(e) = initial_config.ensure_download_dir() {
+        error!(
+            "Nie udało się utworzyć katalogu pobranych {}: {e}",
+            initial_config.resolved_download_dir().display()
+        );
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("Nie udało się utworzyć runtime Tokio");
+
+    let shared_config = Arc::new(RwLock::new(initial_config.clone()));
+    let peers: PeerMap = Arc::new(RwLock::new(HashMap::new()));
+    let (ui_tx, _) = broadcast::channel::<()>(32);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Uruchomienie mDNS discovery wewnątrz kontekstu Tokio
+    let discovery = {
+        let _guard = runtime.enter();
+        match DiscoveryHandle::start(&initial_config, peers.clone(), ui_tx.clone()) {
+            Ok(handle) => Arc::new(handle),
+            Err(e) => {
+                error!("Błąd uruchamiania mDNS discovery: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
+
+    // Uruchomienie serwera HTTP (axum) w tle
+    let server_config = shared_config.clone();
+    let server_shutdown_rx = shutdown_rx.clone();
+    let server_handle = runtime.spawn(async move {
+        if let Err(e) = server::run_server(server_config, server_shutdown_rx).await {
+            error!("Serwer HTTP zakończył działanie z błędem: {e}");
+        }
+    });
+
+    // Obsługa sygnałów systemowych (Ctrl+C / SIGTERM), aby czysto wyrejestrować mDNS
+    let sig_shutdown_tx = shutdown_tx.clone();
+    runtime.spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!("Otrzymano sygnał zamknięcia – kończenie pracy LanDrop...");
+        let _ = sig_shutdown_tx.send(true);
+    });
+
+    // Główna pętla zasobnika systemowego / paska menu na głównym wątku
+    let tray_result = tray::run_tray(
+        runtime.handle().clone(),
+        shared_config,
+        peers,
+        discovery,
+        ui_tx,
+        shutdown_tx.clone(),
+    );
+
+    let _ = shutdown_tx.send(true);
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
+    });
+
+    if let Err(e) = tray_result {
+        error!("Błąd zasobnika systemowego: {e}");
+        std::process::exit(1);
+    }
+
+    info!("LanDrop zakończył działanie.");
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

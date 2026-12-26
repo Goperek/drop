@@ -1,0 +1,26 @@
+# Przykładowa konfiguracja LanDrop dla ThinkPad T14 (CachyOS Linux, KDE Plasma)
+# Skopiuj ten plik do: ~/.config/landrop/config.toml
+
+[device]
+name = "ThinkPad-T14"              # unikalna nazwa urządzenia w LAN
+port = 8765                        # wspólny port serwera HTTP
+download_dir = "~/Downloads/LanDrop"
+auth_token = ""                    # opcjonalny wspólny token (ustaw taki sam na obu komputerach)
+notifications = true
+
+[theme]
+mode = "dark"                      # "dark" | "light" | "system"
+icon_path = ""                     # ścieżka do własnej ikony SVG/PNG (puste = wbudowana)
+background = "#18181b"
+opacity = 0.85
+blur = true
+accent = "#3b82f6"
+text = "#f4f4f5"
+border = "#27272a"
+corner_radius = 12
+font_size = 13
+
+[menu]
+show_ip = false
+show_open_folder = true
+send_prefix = "Wyślij do:"
