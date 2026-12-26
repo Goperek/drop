@@ -1,6 +1,10 @@
 use crate::client::{format_bytes, send_notification};
 use crate::config::Config;
-use crate::history::{HistoryEntry, TransferDirection, TransferHistory, TransferKind, truncate_chars};
+use crate::history::{
+    HistoryEntry, TransferDirection, TransferHistory, TransferKind, save_clipboard_image_cache,
+    truncate_chars,
+};
+use crate::i18n::Strings;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
@@ -13,7 +17,6 @@ use serde::Serialize;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -212,14 +215,28 @@ async fn upload_handler(
         return resp;
     }
 
+    let tr = cfg.tr();
     let sender_name = decode_header(headers, "x-sender-name")
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "nieznane urządzenie".to_string());
+        .unwrap_or_else(|| tr.msg_unknown_device.to_string());
 
     let target_dir = if cfg.device.ask_save_location {
-        staging_dir()
+        ensure_private_staging_dir().await
     } else {
-        cfg.resolved_download_dir()
+        Ok(cfg.resolved_download_dir())
+    };
+    let target_dir = match target_dir {
+        Ok(d) => d,
+        Err(e) => {
+            error!("Nie udało się utworzyć katalogu staging: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("Cannot create staging directory: {e}"),
+                }),
+            )
+                .into_response();
+        }
     };
 
     if let Err(e) = fs::create_dir_all(&target_dir).await {
@@ -266,8 +283,16 @@ async fn upload_handler(
                     .collect();
 
                 tokio::spawn(async move {
-                    finalize_asked_files(items, default_dir, sender, notifications, history, ui_tx)
-                        .await;
+                    finalize_asked_files(
+                        items,
+                        default_dir,
+                        sender,
+                        notifications,
+                        tr,
+                        history,
+                        ui_tx,
+                    )
+                    .await;
                 });
             } else {
                 let total_files = saved_files.len();
@@ -293,18 +318,21 @@ async fn upload_handler(
                 let _ = state.ui_tx.send(());
 
                 if cfg.device.notifications && total_files > 0 {
-                    let title = "LanDrop – odebrano plik".to_string();
+                    let title = tr.notif_received_file_title.to_string();
                     let body = if total_files == 1 {
                         format!(
-                            "{} ({}) od {}",
+                            "{} ({}) {} {}",
                             saved_files[0].filename,
                             format_bytes(saved_files[0].bytes),
+                            tr.msg_from_word,
                             sender_name
                         )
                     } else {
                         format!(
-                            "{total_files} plików ({}) od {}",
+                            "{total_files} {} ({}) {} {}",
+                            tr.msg_files_word,
                             format_bytes(total_bytes),
+                            tr.msg_from_word,
                             sender_name
                         )
                     };
@@ -339,9 +367,10 @@ async fn upload_folder_handler(
         return resp;
     }
 
+    let tr = cfg.tr();
     let sender_name = decode_header(headers, "x-sender-name")
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "nieznane urządzenie".to_string());
+        .unwrap_or_else(|| tr.msg_unknown_device.to_string());
 
     let raw_folder_name = decode_header(headers, "x-folder-name")
         .filter(|s| !s.is_empty())
@@ -349,7 +378,18 @@ async fn upload_folder_handler(
     let clean_folder = sanitize_filename(&raw_folder_name);
 
     let parent_dir = if cfg.device.ask_save_location {
-        staging_dir()
+        match ensure_private_staging_dir().await {
+            Ok(d) => d,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("Cannot create staging directory: {e}"),
+                    }),
+                )
+                    .into_response();
+            }
+        }
     } else {
         cfg.resolved_download_dir()
     };
@@ -445,6 +485,7 @@ async fn upload_folder_handler(
                         default_dir,
                         sender,
                         notifications,
+                        tr,
                         history,
                         ui_tx,
                     )
@@ -469,11 +510,13 @@ async fn upload_folder_handler(
                 let _ = state.ui_tx.send(());
 
                 if cfg.device.notifications {
-                    let title = "LanDrop – odebrano folder".to_string();
+                    let title = tr.notif_received_folder_title.to_string();
                     let body = format!(
-                        "{}/ ({files_count} plików, {}) od {}",
+                        "{}/ ({files_count} {}, {}) {} {}",
                         final_folder_name,
+                        tr.msg_files_word,
                         format_bytes(total_bytes),
+                        tr.msg_from_word,
                         sender_name
                     );
                     tokio::task::spawn_blocking(move || send_notification(&title, &body));
@@ -514,9 +557,10 @@ async fn clipboard_handler(
         return resp;
     }
 
+    let tr = cfg.tr();
     let sender_name = decode_header(headers, "x-sender-name")
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "nieznane urządzenie".to_string());
+        .unwrap_or_else(|| tr.msg_unknown_device.to_string());
 
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -530,7 +574,7 @@ async fn clipboard_handler(
             return (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 Json(ErrorResponse {
-                    error: format!("Zawartość schowka przekracza limit lub błąd odczytu: {e}"),
+                    error: format!("Clipboard payload exceeds limit or read failed: {e}"),
                 }),
             )
                 .into_response();
@@ -541,7 +585,7 @@ async fn clipboard_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
-                error: "Pusta zawartość schowka".to_string(),
+                error: "Empty clipboard payload".to_string(),
             }),
         )
             .into_response();
@@ -552,22 +596,7 @@ async fn clipboard_handler(
         let len = png_vec.len();
 
         // Zapisz kopię PNG w cache, żeby można było ponownie skopiować z historii
-        let cache_dir = Config::config_dir().join("clipboard-cache");
-        let cached_path = match fs::create_dir_all(&cache_dir).await {
-            Ok(()) => {
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let p = cache_dir.join(format!("clip-{ts}.png"));
-                if fs::write(&p, &png_vec).await.is_ok() {
-                    Some(p)
-                } else {
-                    None
-                }
-            }
-            Err(_) => None,
-        };
+        let cached_path = save_clipboard_image_cache(&png_vec).await;
 
         let dims = if cfg.device.auto_clipboard {
             let png_for_cb = png_vec.clone();
@@ -592,7 +621,7 @@ async fn clipboard_handler(
 
         let label = match dims {
             Some((w, h)) => format!("{w}×{h} px"),
-            None => "Obraz PNG".to_string(),
+            None => tr.msg_clipboard_image_label.to_string(),
         };
 
         info!("Odebrano obraz do schowka ({label}, {}) od '{sender_name}'", format_bytes(len as u64));
@@ -609,11 +638,15 @@ async fn clipboard_handler(
 
         if cfg.device.notifications {
             let title = if cfg.device.auto_clipboard {
-                "LanDrop – skopiowano obraz do schowka".to_string()
+                tr.notif_clipboard_image_copied_title.to_string()
             } else {
-                "LanDrop – odebrano obraz ze schowka".to_string()
+                tr.notif_clipboard_image_received_title.to_string()
             };
-            let body = format!("{label} ({}) od {sender_name}", format_bytes(len as u64));
+            let body = format!(
+                "{label} ({}) {} {sender_name}",
+                format_bytes(len as u64),
+                tr.msg_from_word
+            );
             tokio::task::spawn_blocking(move || send_notification(&title, &body));
         }
 
@@ -657,11 +690,11 @@ async fn clipboard_handler(
 
     if cfg.device.notifications {
         let title = if cfg.device.auto_clipboard {
-            "LanDrop – skopiowano do schowka".to_string()
+            tr.notif_clipboard_copied_title.to_string()
         } else {
-            "LanDrop – odebrano tekst ze schowka".to_string()
+            tr.notif_clipboard_received_title.to_string()
         };
-        let body = format!("\"{preview}\" od {sender_name}");
+        let body = format!("\"{preview}\" {} {sender_name}", tr.msg_from_word);
         tokio::task::spawn_blocking(move || send_notification(&title, &body));
     }
 
@@ -676,11 +709,13 @@ async fn clipboard_handler(
         .into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finalize_asked_files(
     items: Vec<(String, u64, PathBuf)>,
     default_dir: PathBuf,
     sender_name: String,
     notifications: bool,
+    tr: &'static Strings,
     history: TransferHistory,
     ui_tx: broadcast::Sender<()>,
 ) {
@@ -688,7 +723,7 @@ async fn finalize_asked_files(
 
     if items.len() == 1 {
         let (filename, bytes, staged_path) = &items[0];
-        let title = format!("Zapisz plik od {sender_name}");
+        let title = format!("{} {sender_name}", tr.dialog_save_file_from);
         let picked = rfd::AsyncFileDialog::new()
             .set_title(&title)
             .set_directory(&default_dir)
@@ -721,9 +756,14 @@ async fn finalize_asked_files(
                 ));
                 let _ = ui_tx.send(());
                 if notifications {
-                    let body = format!("{final_name} ({}) od {sender_name}", format_bytes(*bytes));
+                    let notif_title = tr.notif_saved_file_title;
+                    let body = format!(
+                        "{final_name} ({}) {} {sender_name}",
+                        format_bytes(*bytes),
+                        tr.msg_from_word
+                    );
                     tokio::task::spawn_blocking(move || {
-                        send_notification("LanDrop – zapisano plik", &body)
+                        send_notification(notif_title, &body)
                     });
                 }
             }
@@ -733,7 +773,13 @@ async fn finalize_asked_files(
             }
         }
     } else if !items.is_empty() {
-        let title = format!("Wybierz folder zapisu ({} plików od {sender_name})", items.len());
+        let title = format!(
+            "{} ({} {} {} {sender_name})",
+            tr.dialog_save_files_from,
+            items.len(),
+            tr.msg_files_word,
+            tr.msg_from_word
+        );
         let picked = rfd::AsyncFileDialog::new()
             .set_title(&title)
             .set_directory(&default_dir)
@@ -778,12 +824,15 @@ async fn finalize_asked_files(
 
         let _ = ui_tx.send(());
         if notifications && saved_count > 0 {
+            let notif_title = tr.notif_saved_files_title;
             let body = format!(
-                "{saved_count} plików ({}) od {sender_name}",
-                format_bytes(total_bytes)
+                "{saved_count} {} ({}) {} {sender_name}",
+                tr.msg_files_word,
+                format_bytes(total_bytes),
+                tr.msg_from_word
             );
             tokio::task::spawn_blocking(move || {
-                send_notification("LanDrop – zapisano pliki", &body)
+                send_notification(notif_title, &body)
             });
         }
     }
@@ -798,11 +847,15 @@ async fn finalize_asked_folder(
     default_dir: PathBuf,
     sender_name: String,
     notifications: bool,
+    tr: &'static Strings,
     history: TransferHistory,
     ui_tx: broadcast::Sender<()>,
 ) {
     let _ = fs::create_dir_all(&default_dir).await;
-    let title = format!("Wybierz gdzie zapisać folder '{wanted_name}' od {sender_name}");
+    let title = format!(
+        "{} '{wanted_name}' {} {sender_name}",
+        tr.dialog_save_folder_from, tr.msg_from_word
+    );
     let picked = rfd::AsyncFileDialog::new()
         .set_title(&title)
         .set_directory(&default_dir)
@@ -836,12 +889,15 @@ async fn finalize_asked_folder(
             ));
             let _ = ui_tx.send(());
             if notifications {
+                let notif_title = tr.notif_saved_folder_title;
                 let body = format!(
-                    "{final_name}/ ({files_count} plików, {}) od {sender_name}",
-                    format_bytes(total_bytes)
+                    "{final_name}/ ({files_count} {}, {}) {} {sender_name}",
+                    tr.msg_files_word,
+                    format_bytes(total_bytes),
+                    tr.msg_from_word
                 );
                 tokio::task::spawn_blocking(move || {
-                    send_notification("LanDrop – zapisano folder", &body)
+                    send_notification(notif_title, &body)
                 });
             }
         }
@@ -852,8 +908,15 @@ async fn finalize_asked_folder(
     }
 }
 
-fn staging_dir() -> PathBuf {
-    std::env::temp_dir().join("landrop-staging")
+async fn ensure_private_staging_dir() -> std::io::Result<PathBuf> {
+    let dir = Config::staging_dir();
+    fs::create_dir_all(&dir).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await?;
+    }
+    Ok(dir)
 }
 
 async fn move_file_with_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -953,6 +1016,13 @@ fn unpack_tar_safely<R: std::io::Read>(reader: R, dest_dir: &Path) -> Result<(u6
                 .map_err(|e| format!("Błąd tworzenia pliku {}: {e}", out_path.display()))?;
             let copied = std::io::copy(&mut entry, &mut out_file)
                 .map_err(|e| format!("Błąd zapisu pliku {}: {e}", out_path.display()))?;
+            #[cfg(unix)]
+            if let Ok(mode) = entry.header().mode()
+                && (mode & 0o111) != 0
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = out_file.set_permissions(std::fs::Permissions::from_mode(0o755));
+            }
             files_count += 1;
             total_bytes += copied;
         } else {
@@ -1266,10 +1336,18 @@ mod tests {
             let data = b"hello world";
             let mut header = tar::Header::new_gnu();
             header.set_size(data.len() as u64);
-            header.set_mode(0o644);
+            header.set_mode(0o755);
             header.set_cksum();
             builder
-                .append_data(&mut header, "sub/test.txt", &data[..])
+                .append_data(&mut header, "sub/test.sh", &data[..])
+                .unwrap();
+
+            let mut link_header = tar::Header::new_gnu();
+            link_header.set_entry_type(tar::EntryType::Symlink);
+            link_header.set_size(0);
+            link_header.set_cksum();
+            builder
+                .append_link(&mut link_header, "sub/evil_link", "/etc/passwd")
                 .unwrap();
             builder.finish().unwrap();
         }
@@ -1282,9 +1360,27 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(bytes, 11);
         assert_eq!(
-            std::fs::read_to_string(tmp.join("sub/test.txt")).unwrap(),
+            std::fs::read_to_string(tmp.join("sub/test.sh")).unwrap(),
             "hello world"
         );
+        assert!(!tmp.join("sub/evil_link").exists());
+
+        // Próba path traversal (`../escape.txt`) w surowym nagłówku TAR musi zostać odrzucona
+        let mut bad_tar = vec![0u8; 1536];
+        {
+            let mut header = tar::Header::new_gnu();
+            let path_bytes = b"../escape.txt";
+            header.as_gnu_mut().unwrap().name[..path_bytes.len()].copy_from_slice(path_bytes);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_cksum();
+            bad_tar[..512].copy_from_slice(header.as_bytes());
+            bad_tar[512..516].copy_from_slice(b"evil");
+        }
+        let err = unpack_tar_safely(&bad_tar[..], &tmp).unwrap_err();
+        assert!(err.contains("Odrzucono niebezpieczną ścieżkę"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

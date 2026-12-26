@@ -4,12 +4,13 @@ mod clipboard;
 mod config;
 mod discovery;
 mod history;
+mod i18n;
 mod server;
 mod shortcuts;
 mod tray;
 mod updater;
 
-use crate::client::{TransferContext, TransferTracker};
+use crate::client::TransferContext;
 use crate::config::Config;
 use crate::discovery::{DiscoveryHandle, PeerMap};
 use crate::history::TransferHistory;
@@ -58,6 +59,9 @@ fn main() {
         );
     }
 
+    // Usuń pozostałości po przerwanym stagingu z poprzedniej sesji
+    let _ = std::fs::remove_dir_all(Config::staging_dir());
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -66,7 +70,6 @@ fn main() {
     let shared_config = Arc::new(RwLock::new(initial_config.clone()));
     let peers: PeerMap = Arc::new(RwLock::new(HashMap::new()));
     let history = TransferHistory::load();
-    let tracker = TransferTracker::default();
     let (ui_tx, _) = broadcast::channel::<()>(64);
     let (port_tx, port_rx) = watch::channel(initial_config.device.port);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -122,7 +125,6 @@ fn main() {
     let transfer_ctx = TransferContext {
         config: shared_config,
         history,
-        tracker,
         ui_tx,
     };
 

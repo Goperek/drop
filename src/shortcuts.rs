@@ -24,11 +24,12 @@ impl ShortcutAction {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn description(self) -> &'static str {
+    pub fn description(self, lang: crate::i18n::Language) -> &'static str {
+        let tr = crate::i18n::strings(lang);
         match self {
-            Self::SendFiles => "LanDrop: Wyślij pliki do urządzenia",
-            Self::SendFolder => "LanDrop: Wyślij folder do urządzenia",
-            Self::SendClipboard => "LanDrop: Wyślij schowek do urządzenia",
+            Self::SendFiles => tr.shortcut_desc_files,
+            Self::SendFolder => tr.shortcut_desc_folder,
+            Self::SendClipboard => tr.shortcut_desc_clipboard,
         }
     }
 
@@ -352,13 +353,14 @@ fn parse_key_code(key: &str) -> Result<Code, String> {
 pub fn spawn_wayland_portal_shortcuts(
     rt_handle: &tokio::runtime::Handle,
     cfg: ShortcutsConfig,
+    lang: crate::i18n::Language,
     on_action: impl Fn(ShortcutAction) + Send + Sync + 'static,
-) {
+) -> Option<tokio::task::JoinHandle<()>> {
     if !cfg.enabled {
-        return;
+        return None;
     }
 
-    rt_handle.spawn(async move {
+    Some(rt_handle.spawn(async move {
         use ashpd::desktop::CreateSessionOptions;
         use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
         use futures_util::StreamExt;
@@ -387,7 +389,7 @@ pub fn spawn_wayland_portal_shortcuts(
 
         let mut new_shortcuts = Vec::new();
         for (action, spec) in shortcuts {
-            let mut ns = NewShortcut::new(action.portal_id(), action.description());
+            let mut ns = NewShortcut::new(action.portal_id(), action.description(lang));
             if let Some(trigger) = to_xdg_trigger(spec) {
                 ns = ns.preferred_trigger(trigger.as_str());
             }
@@ -415,7 +417,7 @@ pub fn spawn_wayland_portal_shortcuts(
             }
             Err(e) => warn!("Błąd nasłuchiwania sygnałów GlobalShortcuts Portal: {e}"),
         }
-    });
+    }))
 }
 
 // =============================================================================
@@ -477,7 +479,14 @@ pub fn spawn_ipc_listener(
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     on_action: impl Fn(ShortcutAction) + Send + Sync + 'static,
 ) {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
     let sock_path = ipc_socket_path();
+    let on_action = Arc::new(on_action);
+
     rt_handle.spawn(async move {
         if let Some(parent) = sock_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -495,6 +504,7 @@ pub fn spawn_ipc_listener(
             }
         };
 
+        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
         info!("Gniazdo sterujące IPC aktywne: {}", sock_path.display());
 
         loop {
@@ -506,15 +516,20 @@ pub fn spawn_ipc_listener(
                 accept_res = listener.accept() => accept_res.ok(),
             };
 
-            if let Some((mut stream, _)) = accepted {
-                use tokio::io::AsyncReadExt;
-                let mut buf = String::new();
-                if stream.read_to_string(&mut buf).await.is_ok()
-                    && let Some(action) = ShortcutAction::from_command(&buf)
-                {
-                    info!("Odebrano komendę IPC: {:?}", action);
-                    on_action(action);
-                }
+            if let Some((stream, _)) = accepted {
+                let cb = on_action.clone();
+                tokio::spawn(async move {
+                    let mut limited = stream.take(256);
+                    let mut buf = String::new();
+                    if let Ok(Ok(_)) =
+                        tokio::time::timeout(Duration::from_secs(2), limited.read_to_string(&mut buf))
+                            .await
+                        && let Some(action) = ShortcutAction::from_command(&buf)
+                    {
+                        info!("Odebrano komendę IPC: {:?}", action);
+                        cb(action);
+                    }
+                });
             }
         }
     });

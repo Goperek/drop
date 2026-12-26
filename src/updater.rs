@@ -1,6 +1,8 @@
 use crate::client::send_notification;
 use crate::config::Config;
+use crate::i18n::{self, Language};
 use flate2::read::GzDecoder;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -13,6 +15,7 @@ use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 const MAX_RELEASE_ARCHIVE_BYTES: usize = 64 * 1024 * 1024; // 64 MB
+const MAX_RELEASE_BINARY_BYTES: u64 = 128 * 1024 * 1024; // 128 MB
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
@@ -123,18 +126,19 @@ pub async fn check_and_update(
     let result = run_update_check(&config).await;
     UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
 
-    let notifications = config
+    let (notifications, tr) = config
         .read()
-        .map(|c| c.device.notifications)
-        .unwrap_or(true);
+        .map(|c| (c.device.notifications, c.tr()))
+        .unwrap_or((true, i18n::strings(Language::En)));
 
     match result {
         Ok(Some(new_tag)) => {
             info!("Zaktualizowano LanDrop do {new_tag} – inicjowanie restartu...");
             if notifications {
-                let body = format!("Zainstalowano {new_tag} – ponowne uruchamianie...");
+                let title = tr.notif_update_title;
+                let body = format!("{new_tag}: {}", tr.msg_update_installed);
                 tokio::task::spawn_blocking(move || {
-                    send_notification("LanDrop – aktualizacja", &body);
+                    send_notification(title, &body);
                 })
                 .await
                 .ok();
@@ -145,9 +149,10 @@ pub async fn check_and_update(
         Ok(None) => {
             debug!("LanDrop jest aktualny (v{})", env!("CARGO_PKG_VERSION"));
             if manual && notifications {
-                let body = format!("Masz już najnowszą wersję (v{})", env!("CARGO_PKG_VERSION"));
+                let title = tr.notif_uptodate_title;
+                let body = format!("{} (v{})", tr.msg_already_uptodate, env!("CARGO_PKG_VERSION"));
                 tokio::task::spawn_blocking(move || {
-                    send_notification("LanDrop – aktualny", &body);
+                    send_notification(title, &body);
                 });
             }
         }
@@ -155,9 +160,10 @@ pub async fn check_and_update(
             if manual {
                 warn!("Sprawdzanie aktualizacji nie powiodło się: {err}");
                 if notifications {
+                    let title = tr.notif_update_error_title;
                     let body = err;
                     tokio::task::spawn_blocking(move || {
-                        send_notification("LanDrop – błąd aktualizacji", &body);
+                        send_notification(title, &body);
                     });
                 }
             } else {
@@ -181,6 +187,11 @@ async fn run_update_check(config: &Arc<RwLock<Config>>) -> Result<Option<String>
     } else {
         repo
     };
+    if !is_valid_github_repo(&repo) {
+        return Err(format!(
+            "Nieprawidłowa nazwa repozytorium GitHub w config.toml: '{repo}'"
+        ));
+    }
 
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -223,7 +234,35 @@ async fn run_update_check(config: &Arc<RwLock<Config>>) -> Result<Option<String>
         .ok_or_else(|| format!("Brak paczki {asset_name} w wydaniu {}", release.tag_name))?;
 
     let checksum_name = format!("{asset_name}.sha256");
-    let checksum_asset = release.assets.iter().find(|a| a.name == checksum_name);
+    let checksum_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == checksum_name)
+        .ok_or_else(|| {
+            format!(
+                "Brak pliku sumy kontrolnej {checksum_name} w wydaniu {} – przerwano aktualizację",
+                release.tag_name
+            )
+        })?;
+
+    // Pobierz i zweryfikuj oczekiwaną sumę SHA-256 (fail-closed)
+    let cs_resp = client
+        .get(&checksum_asset.browser_download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Błąd pobierania sumy kontrolnej: {e}"))?;
+    if !cs_resp.status().is_success() {
+        return Err(format!(
+            "Pobieranie sumy kontrolnej {checksum_name} nie powiodło się (HTTP {})",
+            cs_resp.status()
+        ));
+    }
+    let cs_text = cs_resp
+        .text()
+        .await
+        .map_err(|e| format!("Błąd odczytu sumy kontrolnej: {e}"))?;
+    let expected_hex = parse_sha256_file(&cs_text)
+        .ok_or_else(|| format!("Nieprawidłowy format sumy kontrolnej w {checksum_name}"))?;
 
     let archive_resp = client
         .get(&archive_asset.browser_download_url)
@@ -237,48 +276,60 @@ async fn run_update_check(config: &Arc<RwLock<Config>>) -> Result<Option<String>
         ));
     }
 
-    let archive_bytes = archive_resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Błąd odczytu archiwum aktualizacji: {e}"))?;
-    if archive_bytes.len() > MAX_RELEASE_ARCHIVE_BYTES {
+    if let Some(content_len) = archive_resp.content_length()
+        && content_len > MAX_RELEASE_ARCHIVE_BYTES as u64
+    {
         return Err("Archiwum aktualizacji przekracza dopuszczalny rozmiar".to_string());
     }
 
-    // Weryfikacja SHA-256 (jeśli wydanie zawiera plik .sha256)
-    if let Some(cs_asset) = checksum_asset {
-        let cs_resp = client
-            .get(&cs_asset.browser_download_url)
-            .send()
-            .await
-            .map_err(|e| format!("Błąd pobierania sumy kontrolnej: {e}"))?;
-        if cs_resp.status().is_success() {
-            let cs_text = cs_resp
-                .text()
-                .await
-                .map_err(|e| format!("Błąd odczytu sumy kontrolnej: {e}"))?;
-            let expected_hex = cs_text
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let actual_hex = sha256_hex(&archive_bytes);
-            if expected_hex.len() == 64 && actual_hex != expected_hex {
-                return Err(format!(
-                    "Niezgodna suma kontrolna SHA-256 (oczekiwano {expected_hex}, otrzymano {actual_hex})"
-                ));
-            }
-            info!("Zweryfikowano sumę SHA-256 dla {asset_name}");
+    let mut archive_vec = Vec::new();
+    let mut stream = archive_resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("Błąd odczytu archiwum aktualizacji: {e}"))?;
+        if archive_vec.len().saturating_add(chunk.len()) > MAX_RELEASE_ARCHIVE_BYTES {
+            return Err("Archiwum aktualizacji przekracza dopuszczalny rozmiar".to_string());
         }
+        archive_vec.extend_from_slice(&chunk);
     }
 
+    let actual_hex = sha256_hex(&archive_vec);
+    if actual_hex != expected_hex {
+        return Err(format!(
+            "Niezgodna suma kontrolna SHA-256 (oczekiwano {expected_hex}, otrzymano {actual_hex})"
+        ));
+    }
+    info!("Zweryfikowano sumę SHA-256 dla {asset_name}");
+
     // Rozpakowanie binarki `landrop` i atomowa podmiana `current_exe()`
-    let archive_vec = archive_bytes.to_vec();
     tokio::task::spawn_blocking(move || install_binary_from_tar_gz(&archive_vec))
         .await
         .map_err(|e| format!("Błąd wątku instalacji: {e}"))??;
 
     Ok(Some(release.tag_name))
+}
+
+fn is_valid_github_repo(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    valid_part(owner) && valid_part(name)
+}
+
+fn parse_sha256_file(contents: &str) -> Option<String> {
+    let token = contents.split_whitespace().next()?.to_ascii_lowercase();
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token)
+    } else {
+        None
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -303,7 +354,7 @@ fn install_binary_from_tar_gz(tar_gz_bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("Błąd odczytu archiwum .tar.gz: {e}"))?;
 
     for entry_res in entries {
-        let mut entry = entry_res.map_err(|e| format!("Błąd wpisu .tar.gz: {e}"))?;
+        let entry = entry_res.map_err(|e| format!("Błąd wpisu .tar.gz: {e}"))?;
         let path = entry
             .path()
             .map_err(|e| format!("Nieprawidłowa ścieżka w archiwum: {e}"))?;
@@ -311,8 +362,12 @@ fn install_binary_from_tar_gz(tar_gz_bytes: &[u8]) -> Result<(), String> {
         if file_name == Some("landrop") && entry.header().entry_type().is_file() {
             let mut buf = Vec::new();
             entry
+                .take(MAX_RELEASE_BINARY_BYTES + 1)
                 .read_to_end(&mut buf)
                 .map_err(|e| format!("Błąd rozpakowywania binarki: {e}"))?;
+            if buf.len() as u64 > MAX_RELEASE_BINARY_BYTES {
+                return Err("Rozpakowana binarka przekracza dopuszczalny rozmiar".to_string());
+            }
             binary_data = Some(buf);
             break;
         }
@@ -394,5 +449,23 @@ mod tests {
             sha256_hex(b"hello"),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn validates_github_repo_and_sha256_file() {
+        assert!(is_valid_github_repo("Goperek/drop"));
+        assert!(is_valid_github_repo("my-org/landrop.rs"));
+        assert!(!is_valid_github_repo("Goperek/drop/extra"));
+        assert!(!is_valid_github_repo("../evil"));
+        assert!(!is_valid_github_repo("https://evil.example/repo"));
+
+        let valid_line =
+            "2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824  landrop.tar.gz\n";
+        assert_eq!(
+            parse_sha256_file(valid_line).as_deref(),
+            Some("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
+        );
+        assert_eq!(parse_sha256_file("not-a-sha256"), None);
+        assert_eq!(parse_sha256_file(""), None);
     }
 }

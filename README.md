@@ -21,6 +21,7 @@
 - **Flexible Save Behavior:** saves straight into `~/Downloads` by default (no extra nested subfolder), with one-click folder selection and an optional **"Ask where to save"** prompt on incoming transfers.
 - **Customizable Global Shortcuts & CLI IPC:** configure global hotkeys in `config.toml` (macOS, Linux X11, KDE Plasma Wayland via XDG GlobalShortcuts Portal) or bind CLI commands (`landrop send-files`, `landrop send-folder`, `landrop send-clipboard`).
 - **Transfer History:** quick submenu of recent transfers—click any file/folder to reveal it in Finder/Dolphin or any clipboard item to copy it again.
+- **Built-in Multi-Language UI:** switch live between **Auto (System)** and 11 languages (**English, Polski, Deutsch, Español, Français, Italiano, Português, Українська, 中文 (简体), 日本語, 한국어**) directly from **Settings → Language**.
 - **Built-in Auto-Updates & Autostart:** automatically checks GitHub Releases, verifies SHA-256 checksums, atomically swaps the binary, and seamlessly relaunches in place (`exec`). Launch-at-login can be toggled directly from the **Settings** submenu.
 
 ---
@@ -49,7 +50,7 @@ mkdir -p ~/.local/bin
 install -m 755 target/release/landrop ~/.local/bin/landrop
 ```
 
-On Linux (e.g., CachyOS / Arch / KDE Plasma), LanDrop relies exclusively on pure-Rust D-Bus crates (`ksni`, `notify-rust`, `rfd` with `xdg-portal`, `ashpd`) and `rustls`, so **no GTK or OpenSSL development libraries are required**. Ensure `xdg-desktop-portal-kde` (or your desktop's portal implementation) is installed for native file dialogs.
+On Linux (e.g., CachyOS / Arch / KDE Plasma / Ubuntu / Fedora), LanDrop relies exclusively on pure-Rust D-Bus crates (`ksni`, `notify-rust`, `rfd` with `xdg-portal`, `ashpd`) and `rustls`, so **no GTK or OpenSSL development libraries are required**. Ensure `xdg-desktop-portal` (with your desktop backend such as `xdg-desktop-portal-kde` or `xdg-desktop-portal-gtk`) is installed for native file dialogs. On GNOME, install the *AppIndicator and KStatusNotifierItem Support* extension to display the system tray icon. Prebuilt releases target `macos-aarch64` and `linux-x86_64`; Intel Macs and Linux ARM64 machines can build directly from source using the commands above.
 
 ---
 
@@ -72,15 +73,15 @@ ask_save_location = false      # true = open save dialog on every incoming file/
 auto_clipboard = true          # true = automatically copy received clipboard payload
 auth_token = ""                # optional shared secret sent via X-Auth-Token header
 notifications = true
+language = "auto"              # "auto", "en", "pl", "de", "es", "fr", "it", "pt", "uk", "zh", "ja", "ko"
 
 [theme]
 icon_path = ""                 # optional custom SVG/PNG tray icon (empty = built-in white glyph)
-accent = "#ffffff"
 
 [menu]
 show_ip = false                # show peer IP addresses next to device names
 show_open_folder = true
-send_prefix = "Wyślij do:"
+send_prefix = "auto"           # "auto" = localized prefix, "" = hide prefix, or custom text
 
 [shortcuts]
 enabled = true
@@ -141,7 +142,7 @@ LanDrop exposes a minimal peer-to-peer HTTP API on `[device].port`:
 | `/upload-folder` | `POST` | Streaming `application/x-tar` folder upload (`X-Folder-Name`) |
 | `/clipboard` | `POST` | Clipboard payload (`text/plain; charset=utf-8` or `image/png`) |
 
-When `[device].auth_token` is set, all `POST` endpoints require a matching `X-Auth-Token` header verified in constant time.
+When `[device].auth_token` is set, all `POST` endpoints require a matching `X-Auth-Token` header verified in constant time. Traffic is plain HTTP intended for trusted local networks; setting `auth_token` is strongly recommended on shared LANs.
 
 ---
 

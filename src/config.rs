@@ -1,3 +1,4 @@
+use crate::i18n::{self, Language, Strings};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -24,13 +25,13 @@ pub struct DeviceConfig {
     pub auto_clipboard: bool,
     pub auth_token: String,
     pub notifications: bool,
+    pub language: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ThemeConfig {
     pub icon_path: String,
-    pub accent: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -68,15 +69,7 @@ impl Default for DeviceConfig {
             auto_clipboard: true,
             auth_token: String::new(),
             notifications: true,
-        }
-    }
-}
-
-impl Default for ThemeConfig {
-    fn default() -> Self {
-        Self {
-            icon_path: String::new(),
-            accent: "#ffffff".to_string(),
+            language: "auto".to_string(),
         }
     }
 }
@@ -86,7 +79,7 @@ impl Default for MenuConfig {
         Self {
             show_ip: false,
             show_open_folder: true,
-            send_prefix: "Wyślij do:".to_string(),
+            send_prefix: "auto".to_string(),
         }
     }
 }
@@ -197,6 +190,7 @@ impl Config {
         if cfg.updates.check_interval_mins < 5 {
             cfg.updates.check_interval_mins = 5;
         }
+        cfg.device.language = Language::from_code(&cfg.device.language).code().to_string();
 
         Ok(cfg)
     }
@@ -218,6 +212,16 @@ impl Config {
             .map_err(|e| format!("Nie udało się zapisać configu {}: {e}", path.display()))
     }
 
+    /// Zwraca skonfigurowany język interfejsu (`Auto` lub konkretny kod języka).
+    pub fn language(&self) -> Language {
+        Language::from_code(&self.device.language)
+    }
+
+    /// Zwraca aktywny słownik tłumaczeń dla bieżącej konfiguracji.
+    pub fn tr(&self) -> &'static Strings {
+        i18n::for_code(&self.device.language)
+    }
+
     /// Zwraca rozwiniętą ścieżkę katalogu pobranych plików (rozwija `~`).
     pub fn resolved_download_dir(&self) -> PathBuf {
         expand_tilde(&self.device.download_dir)
@@ -228,6 +232,16 @@ impl Config {
         let dir = self.resolved_download_dir();
         fs::create_dir_all(&dir)?;
         Ok(dir)
+    }
+
+    /// Zwraca katalog tymczasowego stagingu (prywatny dla użytkownika).
+    pub fn staging_dir() -> PathBuf {
+        Self::config_dir().join("staging")
+    }
+
+    /// Zwraca katalog pamięci podręcznej obrazów ze schowka.
+    pub fn clipboard_cache_dir() -> PathBuf {
+        Self::config_dir().join("clipboard-cache")
     }
 
     /// Zwraca opcjonalną rozwiniętą ścieżkę do własnej ikony.
@@ -243,52 +257,52 @@ impl Config {
     fn to_commented_toml(&self) -> String {
         format!(
             r#"[device]
-name = "{name}"                # unique device name in LAN
+name = {name}                # unique device name in LAN
 port = {port}                    # shared HTTP server port
-download_dir = "{download_dir}"          # destination folder for received files
+download_dir = {download_dir}          # destination folder for received files
 ask_save_location = {ask_save_location}        # true = prompt where to save on every received transfer
 auto_clipboard = {auto_clipboard}           # true = automatically copy received clipboard payload
-auth_token = "{auth_token}"                # optional shared secret (empty = disabled)
+auth_token = {auth_token}                # optional shared secret (empty = disabled)
 notifications = {notifications}
+language = {language}                    # "auto", "en", "pl", "de", "es", "fr", "it", "pt", "uk", "zh", "ja", "ko"
 
 [theme]
-icon_path = "{icon_path}"                 # optional custom SVG/PNG tray icon (empty = built-in white icon)
-accent = "{accent}"
+icon_path = {icon_path}                 # optional custom SVG/PNG tray icon (empty = built-in white icon)
 
 [menu]
 show_ip = {show_ip}
 show_open_folder = {show_open_folder}
-send_prefix = "{send_prefix}"
+send_prefix = {send_prefix}             # "auto" = localized prefix, "" = hide prefix, or custom text
 
 [shortcuts]
 enabled = {shortcuts_enabled}
-send_files = "{send_files}"       # send files to default/last peer
-send_folder = "{send_folder}"      # send folder to default/last peer
-send_clipboard = "{send_clipboard}"   # send clipboard (text/image) to default/last peer
+send_files = {send_files}       # send files to default/last peer
+send_folder = {send_folder}      # send folder to default/last peer
+send_clipboard = {send_clipboard}   # send clipboard (text/image) to default/last peer
 
 [updates]
 auto_update = {auto_update}            # automatically install new GitHub Releases and restart
-repo = "{repo}"
+repo = {repo}
 check_interval_mins = {check_interval_mins}
 "#,
-            name = escape_toml_str(&self.device.name),
+            name = toml_string_literal(&self.device.name),
             port = self.device.port,
-            download_dir = escape_toml_str(&self.device.download_dir),
+            download_dir = toml_string_literal(&self.device.download_dir),
             ask_save_location = self.device.ask_save_location,
             auto_clipboard = self.device.auto_clipboard,
-            auth_token = escape_toml_str(&self.device.auth_token),
+            auth_token = toml_string_literal(&self.device.auth_token),
             notifications = self.device.notifications,
-            icon_path = escape_toml_str(&self.theme.icon_path),
-            accent = escape_toml_str(&self.theme.accent),
+            language = toml_string_literal(&self.device.language),
+            icon_path = toml_string_literal(&self.theme.icon_path),
             show_ip = self.menu.show_ip,
             show_open_folder = self.menu.show_open_folder,
-            send_prefix = escape_toml_str(&self.menu.send_prefix),
+            send_prefix = toml_string_literal(&self.menu.send_prefix),
             shortcuts_enabled = self.shortcuts.enabled,
-            send_files = escape_toml_str(&self.shortcuts.send_files),
-            send_folder = escape_toml_str(&self.shortcuts.send_folder),
-            send_clipboard = escape_toml_str(&self.shortcuts.send_clipboard),
+            send_files = toml_string_literal(&self.shortcuts.send_files),
+            send_folder = toml_string_literal(&self.shortcuts.send_folder),
+            send_clipboard = toml_string_literal(&self.shortcuts.send_clipboard),
             auto_update = self.updates.auto_update,
-            repo = escape_toml_str(&self.updates.repo),
+            repo = toml_string_literal(&self.updates.repo),
             check_interval_mins = self.updates.check_interval_mins,
         )
     }
@@ -307,8 +321,8 @@ pub fn collapse_tilde(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
 
-fn escape_toml_str(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+fn toml_string_literal(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
 }
 
 /// Rozwija `~` na początku ścieżki do katalogu domowego użytkownika.
@@ -370,5 +384,22 @@ name = "Test-Mac"
             assert_eq!(collapse_tilde(&home.join("Downloads")), "~/Downloads");
         }
         assert_eq!(expand_tilde("/tmp/landrop"), PathBuf::from("/tmp/landrop"));
+    }
+
+    #[test]
+    fn legacy_fields_and_control_chars_roundtrip() {
+        let legacy = r##"
+[device]
+name = "Mac \"Test\"\nLine2"
+
+[theme]
+icon_path = ""
+accent = "#ff00ff"
+"##;
+        let parsed: Config = toml::from_str(legacy).expect("legacy accent field should be ignored");
+        let serialized = parsed.to_commented_toml();
+        let reparsed: Config =
+            toml::from_str(&serialized).expect("escaped control chars should remain valid TOML");
+        assert_eq!(parsed, reparsed);
     }
 }

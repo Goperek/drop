@@ -13,15 +13,14 @@ ARCH="$(uname -m)"
 case "${OS}/${ARCH}" in
   Linux/x86_64)
     ASSET="landrop-linux-x86_64"
-    EXAMPLE_CFG="configs/config.cachyos.example.toml"
     ;;
   Darwin/arm64|Darwin/aarch64)
     ASSET="landrop-macos-aarch64"
-    EXAMPLE_CFG="configs/config.macos.example.toml"
     ;;
   *)
-    echo "Nieobsługiwana platforma: ${OS}/${ARCH}" >&2
-    echo "Obsługiwane: Linux x86_64 oraz macOS ARM64 (Apple Silicon)." >&2
+    echo "Nieobsługiwana platforma dla gotowej binarki: ${OS}/${ARCH}" >&2
+    echo "Gotowe paczki: Linux x86_64 oraz macOS ARM64 (Apple Silicon)." >&2
+    echo "Na innych architekturach zbuduj ze źródeł: cargo build --release" >&2
     exit 1
     ;;
 esac
@@ -55,16 +54,20 @@ if ! curl -fsSL "${DOWNLOAD_URL}" -o "${TMP_DIR}/${ARCHIVE}"; then
     exit 1
   fi
 else
-  curl -fsSL "${CHECKSUM_URL}" -o "${TMP_DIR}/${CHECKSUM}" >/dev/null 2>&1 || true
+  if ! curl -fsSL "${CHECKSUM_URL}" -o "${TMP_DIR}/${CHECKSUM}"; then
+    echo "Błąd: nie udało się pobrać sumy kontrolnej ${CHECKSUM_URL}." >&2
+    exit 1
+  fi
 fi
 
-if [ -f "${TMP_DIR}/${CHECKSUM}" ]; then
-  echo "==> Weryfikacja sumy kontrolnej SHA-256..."
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "${TMP_DIR}" && sha256sum -c "${CHECKSUM}")
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "${TMP_DIR}" && shasum -a 256 -c "${CHECKSUM}")
-  fi
+echo "==> Weryfikacja sumy kontrolnej SHA-256..."
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "${TMP_DIR}" && sha256sum -c "${CHECKSUM}")
+elif command -v shasum >/dev/null 2>&1; then
+  (cd "${TMP_DIR}" && shasum -a 256 -c "${CHECKSUM}")
+else
+  echo "Błąd: brak narzędzia sha256sum/shasum do weryfikacji integralności." >&2
+  exit 1
 fi
 
 echo "==> Rozpakowywanie i instalacja do ${INSTALL_DIR}/landrop..."
@@ -73,10 +76,7 @@ mkdir -p "${INSTALL_DIR}" "${CONFIG_DIR}"
 install -m 755 "${TMP_DIR}/landrop" "${INSTALL_DIR}/landrop"
 
 if [ ! -f "${CONFIG_FILE}" ]; then
-  if [ -f "${TMP_DIR}/${EXAMPLE_CFG}" ]; then
-    cp "${TMP_DIR}/${EXAMPLE_CFG}" "${CONFIG_FILE}"
-    echo "==> Utworzono domyślną konfigurację: ${CONFIG_FILE}"
-  fi
+  echo "==> Domyślna konfiguracja z nazwą tego komputera zostanie utworzona przy starcie: ${CONFIG_FILE}"
 else
   echo "==> Zachowano istniejącą konfigurację: ${CONFIG_FILE}"
 fi
@@ -94,7 +94,7 @@ PartOf=graphical-session.target
 
 [Service]
 ExecStart=%h/.local/bin/landrop
-Restart=always
+Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=landrop=info
 
@@ -133,7 +133,10 @@ elif [ "${OS}" = "Darwin" ]; then
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>StandardOutPath</key>
     <string>/tmp/landrop.out.log</string>
     <key>StandardErrorPath</key>
@@ -143,6 +146,7 @@ elif [ "${OS}" = "Darwin" ]; then
 EOF
 
   echo "==> Ładowanie usługi launchd..."
+  launchctl enable "${GUI_DOMAIN}/com.landrop.agent" >/dev/null 2>&1 || true
   launchctl bootout "${GUI_DOMAIN}" "${PLIST_FILE}" >/dev/null 2>&1 || \
     launchctl unload "${PLIST_FILE}" >/dev/null 2>&1 || true
   launchctl bootstrap "${GUI_DOMAIN}" "${PLIST_FILE}" >/dev/null 2>&1 || \

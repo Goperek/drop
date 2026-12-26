@@ -2,7 +2,8 @@ use crate::clipboard::{self, ClipboardPayload};
 use crate::config::Config;
 use crate::discovery::Peer;
 use crate::history::{
-    HistoryEntry, TransferDirection, TransferHistory, TransferKind, truncate_chars,
+    HistoryEntry, TransferDirection, TransferHistory, TransferKind, save_clipboard_image_cache,
+    truncate_chars,
 };
 use futures_util::StreamExt;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
@@ -34,70 +35,11 @@ fn http_client() -> &'static Client {
     HTTP_CLIENT.get_or_init(|| {
         Client::builder()
             .connect_timeout(Duration::from_secs(5))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .expect("Nie udało się utworzyć klienta HTTP")
     })
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct TransferStatus {
-    pub active: bool,
-    pub label: String,
-    pub sent_bytes: u64,
-    pub total_bytes: Option<u64>,
-    pub last_message: Option<String>,
-    pub last_error: bool,
-}
-
-#[derive(Clone, Default)]
-pub struct TransferTracker {
-    inner: Arc<RwLock<TransferStatus>>,
-}
-
-impl TransferTracker {
-    pub fn snapshot(&self) -> TransferStatus {
-        self.inner
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn begin(&self, label: String, total_bytes: Option<u64>) {
-        if let Ok(mut g) = self.inner.write() {
-            g.active = true;
-            g.label = label;
-            g.sent_bytes = 0;
-            g.total_bytes = total_bytes;
-        }
-    }
-
-    pub fn advance(&self, delta: u64) {
-        if let Ok(mut g) = self.inner.write() {
-            g.sent_bytes = g.sent_bytes.saturating_add(delta);
-        }
-    }
-
-    pub fn finish_ok(&self, message: String) {
-        if let Ok(mut g) = self.inner.write() {
-            g.active = false;
-            g.label.clear();
-            g.sent_bytes = 0;
-            g.total_bytes = None;
-            g.last_message = Some(message);
-            g.last_error = false;
-        }
-    }
-
-    pub fn finish_err(&self, message: String) {
-        if let Ok(mut g) = self.inner.write() {
-            g.active = false;
-            g.label.clear();
-            g.sent_bytes = 0;
-            g.total_bytes = None;
-            g.last_message = Some(message);
-            g.last_error = true;
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -106,12 +48,11 @@ pub struct UploadResult {
     pub bytes_sent: u64,
 }
 
-/// Wspólny kontekst transferów współdzielony przez GUI Drop Zone, zasobnik i skróty.
+/// Wspólny kontekst transferów współdzielony przez zasobnik i skróty.
 #[derive(Clone)]
 pub struct TransferContext {
     pub config: Arc<RwLock<Config>>,
     pub history: TransferHistory,
-    pub tracker: TransferTracker,
     pub ui_tx: broadcast::Sender<()>,
 }
 
@@ -126,7 +67,8 @@ impl TransferContext {
 
 /// Otwiera natywne okno wyboru wielu plików (`rfd`) i wysyła je strumieniem do wskazanego peera.
 pub async fn pick_and_send_files(peer: Peer, ctx: TransferContext) {
-    let title = format!("Wyślij pliki do {}", peer.name);
+    let tr = ctx.config_snapshot().tr();
+    let title = format!("{} {}", tr.dialog_send_files_to, peer.name);
     let picked = rfd::AsyncFileDialog::new()
         .set_title(&title)
         .pick_files()
@@ -146,7 +88,8 @@ pub async fn pick_and_send_files(peer: Peer, ctx: TransferContext) {
 
 /// Otwiera natywne okno wyboru folderu (`rfd`) i wysyła cały katalog jako strumień TAR do peera.
 pub async fn pick_and_send_folder(peer: Peer, ctx: TransferContext) {
-    let title = format!("Wyślij folder do {}", peer.name);
+    let tr = ctx.config_snapshot().tr();
+    let title = format!("{} {}", tr.dialog_send_folder_to, peer.name);
     let picked = rfd::AsyncFileDialog::new()
         .set_title(&title)
         .pick_folder()
@@ -160,7 +103,7 @@ pub async fn pick_and_send_folder(peer: Peer, ctx: TransferContext) {
     send_paths(peer, vec![folder_handle.path().to_path_buf()], ctx).await;
 }
 
-/// Wysyła dowolną listę plików i/lub folderów (np. z Drag & Drop) do wskazanego peera.
+/// Wysyła dowolną listę plików i/lub folderów do wskazanego peera.
 pub async fn send_paths(peer: Peer, paths: Vec<PathBuf>, ctx: TransferContext) {
     if paths.is_empty() {
         return;
@@ -179,11 +122,8 @@ pub async fn send_paths(peer: Peer, paths: Vec<PathBuf>, ctx: TransferContext) {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "folder".to_string());
-            ctx.tracker
-                .begin(format!("Wysyłanie folderu {folder_name}/ → {}", peer.name), None);
-            let _ = ctx.ui_tx.send(());
 
-            match send_folder(&peer, &path, &cfg, &ctx.tracker, &ctx.ui_tx).await {
+            match send_folder(&peer, &path, &cfg).await {
                 Ok(res) => {
                     sent_ok += 1;
                     total_bytes += res.bytes_sent;
@@ -207,7 +147,11 @@ pub async fn send_paths(peer: Peer, paths: Vec<PathBuf>, ctx: TransferContext) {
                     ));
                 }
                 Err(err) => {
-                    error!("Nie udało się wysłać folderu {} do {}: {err}", path.display(), peer.name);
+                    error!(
+                        "Nie udało się wysłać folderu {} do {}: {err}",
+                        path.display(),
+                        peer.name
+                    );
                     errors.push(format!("{folder_name}/: {err}"));
                 }
             }
@@ -216,12 +160,8 @@ pub async fn send_paths(peer: Peer, paths: Vec<PathBuf>, ctx: TransferContext) {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "plik".to_string());
-            let file_len = tokio::fs::metadata(&path).await.ok().map(|m| m.len());
-            ctx.tracker
-                .begin(format!("Wysyłanie {file_name} → {}", peer.name), file_len);
-            let _ = ctx.ui_tx.send(());
 
-            match send_file(&peer, &path, &cfg, Some((&ctx.tracker, &ctx.ui_tx))).await {
+            match send_file(&peer, &path, &cfg).await {
                 Ok(res) => {
                     sent_ok += 1;
                     total_bytes += res.bytes_sent;
@@ -245,64 +185,68 @@ pub async fn send_paths(peer: Peer, paths: Vec<PathBuf>, ctx: TransferContext) {
                     ));
                 }
                 Err(err) => {
-                    error!("Nie udało się wysłać pliku {} do {}: {err}", path.display(), peer.name);
+                    error!(
+                        "Nie udało się wysłać pliku {} do {}: {err}",
+                        path.display(),
+                        peer.name
+                    );
                     errors.push(format!("{file_name}: {err}"));
                 }
             }
         }
+    }
+
+    if sent_ok > 0 {
         let _ = ctx.ui_tx.send(());
     }
 
+    let tr = cfg.tr();
     if errors.is_empty() && sent_ok > 0 {
         let msg = if total_items == 1 {
-            format!("Wysłano {last_name} ({}) → {}", format_bytes(total_bytes), peer.name)
+            format!(
+                "{} {last_name} ({}) → {}",
+                tr.msg_sent_single,
+                format_bytes(total_bytes),
+                peer.name
+            )
         } else {
             format!(
-                "Wysłano {sent_ok} elementów ({}) → {}",
+                "{} {sent_ok} ({}) → {}",
+                tr.msg_sent_multi,
                 format_bytes(total_bytes),
                 peer.name
             )
         };
-        ctx.tracker.finish_ok(msg.clone());
         if cfg.device.notifications {
-            let summary = "LanDrop – wysłano".to_string();
+            let summary = tr.notif_sent_title.to_string();
             tokio::task::spawn_blocking(move || send_notification(&summary, &msg));
         }
     } else if !errors.is_empty() {
         let joined = errors.join("; ");
-        let msg = format!("Błąd wysyłania do {}: {joined}", peer.name);
-        ctx.tracker.finish_err(msg.clone());
+        let msg = format!("{} {}: {joined}", tr.msg_send_error_prefix, peer.name);
         if cfg.device.notifications {
-            let summary = "LanDrop – błąd wysyłania".to_string();
+            let summary = tr.notif_send_error_title.to_string();
             tokio::task::spawn_blocking(move || send_notification(&summary, &msg));
         }
     }
-    let _ = ctx.ui_tx.send(());
 }
 
 /// Odczytuje aktualny schowek systemowy (tekst lub obraz) i wysyła go do wskazanego peera.
 pub async fn send_clipboard(peer: Peer, ctx: TransferContext) {
     let cfg = ctx.config_snapshot();
-    ctx.tracker
-        .begin(format!("Wysyłanie schowka → {}", peer.name), None);
-    let _ = ctx.ui_tx.send(());
+    let tr = cfg.tr();
 
     let payload = match tokio::task::spawn_blocking(clipboard::read_clipboard).await {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => {
-            ctx.tracker.finish_err(e.clone());
             if cfg.device.notifications {
-                let body = e;
-                tokio::task::spawn_blocking(move || {
-                    send_notification("LanDrop – schowek", &body)
-                });
+                let title = tr.notif_clipboard_title;
+                tokio::task::spawn_blocking(move || send_notification(title, &e));
             }
-            let _ = ctx.ui_tx.send(());
             return;
         }
         Err(e) => {
-            ctx.tracker.finish_err(format!("Błąd odczytu schowka: {e}"));
-            let _ = ctx.ui_tx.send(());
+            error!("Błąd wątku odczytu schowka: {e}");
             return;
         }
     };
@@ -318,14 +262,14 @@ pub async fn send_clipboard(peer: Peer, ctx: TransferContext) {
         req = req.header("X-Auth-Token", &cfg.device.auth_token);
     }
 
-    let (kind, preview, bytes_len, saved_text) = match payload {
+    let (kind, preview, bytes_len, saved_text, image_bytes) = match payload {
         ClipboardPayload::Text(text) => {
             let len = text.len() as u64;
             let preview = truncate_chars(&text, 64);
             req = req
                 .header("Content-Type", "text/plain; charset=utf-8")
                 .body(text.clone());
-            (TransferKind::ClipboardText, preview, len, Some(text))
+            (TransferKind::ClipboardText, preview, len, Some(text), None)
         }
         ClipboardPayload::ImagePng {
             png_bytes,
@@ -334,19 +278,31 @@ pub async fn send_clipboard(peer: Peer, ctx: TransferContext) {
         } => {
             let len = png_bytes.len() as u64;
             let label = format!("{width}×{height} px");
-            req = req.header("Content-Type", "image/png").body(png_bytes);
-            (TransferKind::ClipboardImage, label, len, None)
+            req = req
+                .header("Content-Type", "image/png")
+                .body(png_bytes.clone());
+            (
+                TransferKind::ClipboardImage,
+                label,
+                len,
+                None,
+                Some(png_bytes),
+            )
         }
     };
 
     let send_res = req.send().await;
     match send_res {
         Ok(resp) if resp.status().is_success() => {
+            let cached_path = match image_bytes {
+                Some(ref png) => save_clipboard_image_cache(png).await,
+                None => None,
+            };
             let msg = match kind {
                 TransferKind::ClipboardImage => {
-                    format!("Wysłano obraz ({preview}) → {}", peer.name)
+                    format!("{} ({preview}) → {}", tr.msg_sent_image, peer.name)
                 }
-                _ => format!("Wysłano schowek: \"{preview}\" → {}", peer.name),
+                _ => format!("{} \"{preview}\" → {}", tr.msg_sent_clipboard, peer.name),
             };
             info!("{msg}");
             ctx.history.record(HistoryEntry::new(
@@ -355,54 +311,43 @@ pub async fn send_clipboard(peer: Peer, ctx: TransferContext) {
                 preview,
                 bytes_len,
                 peer.name.clone(),
-                None,
+                cached_path,
                 saved_text,
             ));
-            ctx.tracker.finish_ok(msg.clone());
+            let _ = ctx.ui_tx.send(());
             if cfg.device.notifications {
-                tokio::task::spawn_blocking(move || {
-                    send_notification("LanDrop – wysłano schowek", &msg)
-                });
+                let title = tr.notif_clipboard_sent_title;
+                tokio::task::spawn_blocking(move || send_notification(title, &msg));
             }
         }
         Ok(resp) => {
             let status = resp.status();
             let err_msg = if status == reqwest::StatusCode::UNAUTHORIZED {
-                "Błąd autoryzacji (niezgodny auth_token)".to_string()
+                tr.msg_auth_error.to_string()
             } else {
                 let text = resp.text().await.unwrap_or_default();
-                format!("Serwer zwrócił błąd HTTP {status}: {text}")
+                format!("HTTP {status}: {text}")
             };
             error!("Błąd wysyłania schowka do {}: {err_msg}", peer.name);
-            ctx.tracker.finish_err(err_msg.clone());
             if cfg.device.notifications {
+                let title = tr.notif_clipboard_error_title;
                 let body = format!("{}: {err_msg}", peer.name);
-                tokio::task::spawn_blocking(move || {
-                    send_notification("LanDrop – błąd schowka", &body)
-                });
+                tokio::task::spawn_blocking(move || send_notification(title, &body));
             }
         }
         Err(e) => {
-            let err_msg = format!("Błąd połączenia z {url}: {e}");
-            error!("{err_msg}");
-            ctx.tracker.finish_err(err_msg.clone());
+            let err_msg = format!("{url}: {e}");
+            error!("Błąd połączenia z {err_msg}");
             if cfg.device.notifications {
-                tokio::task::spawn_blocking(move || {
-                    send_notification("LanDrop – błąd schowka", &err_msg)
-                });
+                let title = tr.notif_clipboard_error_title;
+                tokio::task::spawn_blocking(move || send_notification(title, &err_msg));
             }
         }
     }
-    let _ = ctx.ui_tx.send(());
 }
 
 /// Wysyła plik strumieniem bezpośrednio z dysku na `POST /upload` odbiorcy (bez ładowania do RAM-u).
-pub async fn send_file(
-    peer: &Peer,
-    path: &Path,
-    config: &Config,
-    progress: Option<(&TransferTracker, &broadcast::Sender<()>)>,
-) -> Result<UploadResult, String> {
+pub async fn send_file(peer: &Peer, path: &Path, config: &Config) -> Result<UploadResult, String> {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -418,25 +363,7 @@ pub async fn send_file(
         .map_err(|e| format!("Nie można odczytać metadanych pliku: {e}"))?;
     let file_size = metadata.len();
 
-    let body = if let Some((tracker, ui_tx)) = progress {
-        let tracker_c = tracker.clone();
-        let ui_c = ui_tx.clone();
-        let mut last_notify = 0u64;
-        let stream = ReaderStream::new(file).map(move |res| {
-            if let Ok(ref bytes) = res {
-                tracker_c.advance(bytes.len() as u64);
-                let sent = tracker_c.snapshot().sent_bytes;
-                if sent.saturating_sub(last_notify) >= 256 * 1024 {
-                    last_notify = sent;
-                    let _ = ui_c.send(());
-                }
-            }
-            res
-        });
-        Body::wrap_stream(stream)
-    } else {
-        Body::wrap_stream(ReaderStream::new(file))
-    };
+    let body = Body::wrap_stream(ReaderStream::new(file));
 
     let url = format!("http://{}:{}/upload", peer.ip, peer.port);
     let encoded_filename = utf8_percent_encode(&file_name, HEADER_ENCODE_SET).to_string();
@@ -461,7 +388,7 @@ pub async fn send_file(
 
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("Błąd autoryzacji (niezgodny auth_token)".to_string());
+        return Err(config.tr().msg_auth_error.to_string());
     }
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();
@@ -479,8 +406,6 @@ pub async fn send_folder(
     peer: &Peer,
     folder_path: &Path,
     config: &Config,
-    tracker: &TransferTracker,
-    ui_tx: &broadcast::Sender<()>,
 ) -> Result<UploadResult, String> {
     let folder_name = folder_path
         .file_name()
@@ -503,21 +428,12 @@ pub async fn send_folder(
         Ok(())
     });
 
-    let tracker_c = tracker.clone();
-    let ui_c = ui_tx.clone();
     let counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counter_c = counter.clone();
-    let mut last_notify = 0u64;
 
     let stream = ReaderStream::new(reader).map(move |res| {
         if let Ok(ref bytes) = res {
-            let n = bytes.len() as u64;
-            let sent = counter_c.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
-            tracker_c.advance(n);
-            if sent.saturating_sub(last_notify) >= 256 * 1024 {
-                last_notify = sent;
-                let _ = ui_c.send(());
-            }
+            counter_c.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         res
     });
@@ -549,7 +465,7 @@ pub async fn send_folder(
 
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("Błąd autoryzacji (niezgodny auth_token)".to_string());
+        return Err(config.tr().msg_auth_error.to_string());
     }
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();

@@ -1,10 +1,12 @@
 use crate::config::Config;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 
 const MAX_HISTORY_ENTRIES: usize = 25;
@@ -79,7 +81,7 @@ impl HistoryEntry {
         }
     }
 
-    pub fn menu_label(&self, formatted_size: &str) -> String {
+    pub fn menu_label(&self, formatted_size: &str, image_prefix: &str) -> String {
         let preview = truncate_chars(&self.name, 28);
         match self.kind {
             TransferKind::ClipboardText => {
@@ -94,9 +96,10 @@ impl HistoryEntry {
             }
             TransferKind::ClipboardImage => {
                 format!(
-                    "{} [{}] Obraz: {} • {} ({})",
+                    "{} [{}] {} {} • {} ({})",
                     self.direction_symbol(),
                     self.formatted_time(),
+                    image_prefix,
                     preview,
                     self.peer_name,
                     formatted_size
@@ -130,14 +133,20 @@ impl HistoryEntry {
 pub struct TransferHistory {
     entries: Arc<RwLock<Vec<HistoryEntry>>>,
     path: PathBuf,
+    cache_dir: PathBuf,
 }
 
 impl TransferHistory {
     pub fn load() -> Self {
-        Self::load_from(Config::config_dir().join("history.json"))
+        let hist = Self::load_from_with_cache(
+            Config::config_dir().join("history.json"),
+            Config::clipboard_cache_dir(),
+        );
+        hist.prune_orphaned_cache();
+        hist
     }
 
-    pub fn load_from(path: PathBuf) -> Self {
+    pub fn load_from_with_cache(path: PathBuf, cache_dir: PathBuf) -> Self {
         let entries = match fs::read_to_string(&path) {
             Ok(raw) => serde_json::from_str::<Vec<HistoryEntry>>(&raw).unwrap_or_else(|e| {
                 warn!("Nie udało się sparsować historii {}: {e}", path.display());
@@ -148,6 +157,7 @@ impl TransferHistory {
         Self {
             entries: Arc::new(RwLock::new(entries)),
             path,
+            cache_dir,
         }
     }
 
@@ -155,7 +165,9 @@ impl TransferHistory {
         if let Ok(mut list) = self.entries.write() {
             list.insert(0, entry);
             if list.len() > MAX_HISTORY_ENTRIES {
-                list.truncate(MAX_HISTORY_ENTRIES);
+                for evicted in list.drain(MAX_HISTORY_ENTRIES..) {
+                    self.cleanup_entry_cache(&evicted);
+                }
             }
             self.persist_locked(&list);
         }
@@ -170,9 +182,12 @@ impl TransferHistory {
 
     pub fn clear(&self) {
         if let Ok(mut list) = self.entries.write() {
-            list.clear();
+            for entry in list.drain(..) {
+                self.cleanup_entry_cache(&entry);
+            }
             self.persist_locked(&list);
         }
+        self.prune_orphaned_cache();
     }
 
     pub fn last_peer_name(&self) -> Option<String> {
@@ -180,6 +195,32 @@ impl TransferHistory {
             .read()
             .ok()
             .and_then(|g| g.first().map(|e| e.peer_name.clone()))
+    }
+
+    fn cleanup_entry_cache(&self, entry: &HistoryEntry) {
+        if let Some(ref path) = entry.local_path
+            && path.parent() == Some(self.cache_dir.as_path())
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn prune_orphaned_cache(&self) {
+        let Ok(read_dir) = fs::read_dir(&self.cache_dir) else {
+            return;
+        };
+        let referenced: HashSet<PathBuf> = self
+            .entries
+            .read()
+            .map(|list| list.iter().filter_map(|e| e.local_path.clone()).collect())
+            .unwrap_or_default();
+
+        for item in read_dir.flatten() {
+            let path = item.path();
+            if path.is_file() && !referenced.contains(&path) {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 
     fn persist_locked(&self, list: &[HistoryEntry]) {
@@ -197,6 +238,29 @@ impl TransferHistory {
             }
             Err(e) => warn!("Błąd serializacji historii: {e}"),
         }
+    }
+}
+
+/// Zapisuje obraz PNG ze schowka w pamięci podręcznej (do ponownego użycia z historii transferów).
+pub async fn save_clipboard_image_cache(png_bytes: &[u8]) -> Option<PathBuf> {
+    let cache_dir = Config::clipboard_cache_dir();
+    if tokio::fs::create_dir_all(&cache_dir).await.is_err() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tokio::fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700)).await;
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = cache_dir.join(format!("clip-{ts}.png"));
+    if tokio::fs::write(&path, png_bytes).await.is_ok() {
+        Some(path)
+    } else {
+        None
     }
 }
 
@@ -286,7 +350,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("landrop-hist-test-{}.json", std::process::id()));
         let _ = fs::remove_file(&tmp);
 
-        let hist = TransferHistory::load_from(tmp.clone());
+        let cache_dir = std::env::temp_dir().join(format!("landrop-hist-cache-{}", std::process::id()));
+        let hist = TransferHistory::load_from_with_cache(tmp.clone(), cache_dir.clone());
         for i in 0..30 {
             hist.record(HistoryEntry::new(
                 TransferDirection::Sent,
@@ -299,7 +364,7 @@ mod tests {
             ));
         }
 
-        let loaded = TransferHistory::load_from(tmp.clone());
+        let loaded = TransferHistory::load_from_with_cache(tmp.clone(), cache_dir);
         let list = loaded.list();
         assert_eq!(list.len(), MAX_HISTORY_ENTRIES);
         assert_eq!(list[0].name, "plik_29.txt");
@@ -307,5 +372,50 @@ mod tests {
         loaded.clear();
         assert!(loaded.list().is_empty());
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn clearing_history_deletes_cached_images_but_keeps_user_files() {
+        let base = std::env::temp_dir().join(format!("landrop-cache-test-{}", std::process::id()));
+        let cache_dir = base.join("clipboard-cache");
+        let user_dir = base.join("downloads");
+        let hist_path = base.join("history.json");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&user_dir).unwrap();
+
+        let cached_png = cache_dir.join("clip-1.png");
+        let orphan_png = cache_dir.join("clip-orphan.png");
+        let user_file = user_dir.join("photo.png");
+        fs::write(&cached_png, b"png").unwrap();
+        fs::write(&orphan_png, b"orphan").unwrap();
+        fs::write(&user_file, b"user").unwrap();
+
+        let hist = TransferHistory::load_from_with_cache(hist_path, cache_dir);
+        hist.record(HistoryEntry::new(
+            TransferDirection::Received,
+            TransferKind::ClipboardImage,
+            "10x10 px".to_string(),
+            3,
+            "Peer".to_string(),
+            Some(cached_png.clone()),
+            None,
+        ));
+        hist.record(HistoryEntry::new(
+            TransferDirection::Received,
+            TransferKind::File,
+            "photo.png".to_string(),
+            4,
+            "Peer".to_string(),
+            Some(user_file.clone()),
+            None,
+        ));
+
+        hist.clear();
+        assert!(!cached_png.exists(), "cached image should be removed on clear");
+        assert!(!orphan_png.exists(), "orphaned cache image should be pruned");
+        assert!(user_file.exists(), "user file outside cache must never be deleted");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -9,15 +9,15 @@ ask_save_location = false          # true = ask where to save on every incoming 
 auto_clipboard = true              # true = automatically copy received clipboard payload
 auth_token = ""                    # optional shared secret (must match on both peers)
 notifications = true
+language = "auto"                  # "auto", "en", "pl", "de", "es", "fr", "it", "pt", "uk", "zh", "ja", "ko"
 
 [theme]
 icon_path = ""                     # optional custom SVG/PNG tray icon (empty = built-in white glyph)
-accent = "#ffffff"
 
 [menu]
 show_ip = false
 show_open_folder = true
-send_prefix = "Wyślij do:"
+send_prefix = "auto"               # "auto" = localized prefix, "" = hide prefix, or custom text
 
 [shortcuts]
 enabled = true

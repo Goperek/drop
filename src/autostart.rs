@@ -86,7 +86,10 @@ fn set_enabled_macos(enable: bool) -> Result<(), String> {
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
     <key>StandardOutPath</key>
     <string>/tmp/landrop.out.log</string>
     <key>StandardErrorPath</key>
@@ -94,11 +97,16 @@ fn set_enabled_macos(enable: bool) -> Result<(), String> {
 </dict>
 </plist>
 "#,
-            exe.display()
+            escape_xml(&exe.to_string_lossy())
         );
 
         fs::write(&plist_path, plist)
             .map_err(|e| format!("Nie udało się zapisać {}: {e}", plist_path.display()))?;
+
+        // Wyczyść ewentualną flagę disabled po wcześniejszym wyłączeniu autostartu
+        let _ = Command::new("launchctl")
+            .args(["enable", &format!("{domain}/com.landrop.agent")])
+            .output();
 
         // Zarejestruj agenta w launchd, jeśli nie jest jeszcze załadowany
         let loaded = Command::new("launchctl")
@@ -194,7 +202,7 @@ PartOf=graphical-session.target
 
 [Service]
 ExecStart={}
-Restart=always
+Restart=on-failure
 RestartSec=3
 Environment=RUST_LOG=landrop=info
 
@@ -256,4 +264,33 @@ WantedBy=graphical-session.target
         info!("Wyłączono autostart XDG");
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_xml_entities_for_plist() {
+        assert_eq!(
+            escape_xml("/Users/a&b/<landrop>\"'"),
+            "/Users/a&amp;b/&lt;landrop&gt;&quot;&apos;"
+        );
+    }
 }

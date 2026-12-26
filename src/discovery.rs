@@ -295,33 +295,24 @@ fn detect_local_ipv4() -> Option<Ipv4Addr> {
 }
 
 fn select_best_ipv4<I: IntoIterator<Item = Ipv4Addr>>(ips: I) -> Option<Ipv4Addr> {
-    let mut best_private: Option<Ipv4Addr> = None;
-    let mut other_non_link: Option<Ipv4Addr> = None;
-    let mut link_local_fallback: Option<Ipv4Addr> = None;
-
-    for ip in ips {
-        if ip.is_loopback() || ip.is_unspecified() {
-            continue;
-        }
-        if ip.is_link_local() {
-            if link_local_fallback.is_none() {
-                link_local_fallback = Some(ip);
-            }
-            continue;
-        }
-        let octets = ip.octets();
-        // Preferuj typowe podsieci LAN 192.168.x.x i 10.x.x.x (wyżej niż np. 172.17.x.x Dockera)
-        if octets[0] == 192 && octets[1] == 168 {
-            return Some(ip);
-        }
-        if ip.is_private() && best_private.is_none() {
-            best_private = Some(ip);
-        } else if other_non_link.is_none() {
-            other_non_link = Some(ip);
-        }
-    }
-
-    best_private.or(other_non_link).or(link_local_fallback)
+    // Deterministyczny wybór adresu: 192.168.x.x -> 10.x.x.x -> inne prywatne -> inne publiczne -> link-local
+    ips.into_iter()
+        .filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .min_by_key(|ip| {
+            let octets = ip.octets();
+            let tier = if ip.is_link_local() {
+                4u8
+            } else if octets[0] == 192 && octets[1] == 168 {
+                0
+            } else if octets[0] == 10 {
+                1
+            } else if ip.is_private() {
+                2
+            } else {
+                3
+            };
+            (tier, *ip)
+        })
 }
 
 fn sanitize_instance_name(name: &str) -> String {

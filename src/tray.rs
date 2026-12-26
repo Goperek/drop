@@ -3,11 +3,12 @@ use crate::client::{self, TransferContext, format_bytes, send_notification};
 use crate::config::{Config, collapse_tilde};
 use crate::discovery::{DiscoveryHandle, Peer, PeerMap, sorted_peers};
 use crate::history::{HistoryEntry, TransferHistory, activate_history_entry};
+use crate::i18n::{self, Language};
 use crate::shortcuts::{GlobalShortcutController, ShortcutAction, display_shortcut};
 use crate::updater;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
@@ -60,7 +61,12 @@ pub fn run_tray(
 }
 
 pub fn format_peer_label(peer: &Peer, cfg: &Config) -> String {
-    let prefix = cfg.menu.send_prefix.trim();
+    let raw_prefix = cfg.menu.send_prefix.trim();
+    let prefix = if raw_prefix.eq_ignore_ascii_case("auto") {
+        cfg.tr().send_prefix
+    } else {
+        raw_prefix
+    };
     if cfg.menu.show_ip {
         if prefix.is_empty() {
             format!("{} ({})", peer.name, peer.ip)
@@ -105,9 +111,11 @@ pub fn dispatch_shortcut_action(
     transfer_ctx: &TransferContext,
 ) {
     let Some(peer) = pick_default_peer(peers, &transfer_ctx.history) else {
-        if transfer_ctx.config_snapshot().device.notifications {
-            std::thread::spawn(|| {
-                send_notification("LanDrop", "Brak wykrytych urządzeń w sieci lokalnej");
+        let cfg = transfer_ctx.config_snapshot();
+        if cfg.device.notifications {
+            let msg = cfg.tr().msg_no_peers;
+            std::thread::spawn(move || {
+                send_notification("LanDrop", msg);
             });
         }
         return;
@@ -169,13 +177,12 @@ fn open_path_with_os(path: &Path) {
 
 /// Otwiera natywny wybór folderu zapisu, aktualizuje config i zapisuje go w `config.toml`.
 pub async fn change_download_dir(config: Arc<RwLock<Config>>, ui_tx: broadcast::Sender<()>) {
-    let current_dir = config
+    let (current_dir, dialog_title) = config
         .read()
-        .map(|g| g.resolved_download_dir())
-        .unwrap_or_default();
+        .map(|g| (g.resolved_download_dir(), g.tr().dialog_choose_default_dir))
+        .unwrap_or_else(|_| (std::path::PathBuf::new(), i18n::strings(Language::En).dialog_choose_default_dir));
 
-    let mut dialog =
-        rfd::AsyncFileDialog::new().set_title("Wybierz domyślny folder zapisu LanDrop");
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(dialog_title);
     if current_dir.exists() {
         dialog = dialog.set_directory(&current_dir);
     }
@@ -185,20 +192,20 @@ pub async fn change_download_dir(config: Arc<RwLock<Config>>, ui_tx: broadcast::
     };
 
     let new_dir_str = collapse_tilde(folder.path());
-    let (saved_ok, notifications) = {
+    let (saved_ok, notifications, tr) = {
         let mut guard = match config.write() {
             Ok(g) => g,
             Err(_) => return,
         };
         guard.device.download_dir = new_dir_str.clone();
-        (guard.save(), guard.device.notifications)
+        (guard.save(), guard.device.notifications, guard.tr())
     };
 
     match saved_ok {
         Ok(()) => {
             info!("Zmieniono folder zapisu na: {new_dir_str}");
             if notifications {
-                let body = format!("Nowy folder zapisu: {new_dir_str}");
+                let body = format!("{} {new_dir_str}", tr.msg_new_save_folder);
                 tokio::task::spawn_blocking(move || send_notification("LanDrop", &body));
             }
         }
@@ -277,29 +284,61 @@ pub fn toggle_auto_update(config: &Arc<RwLock<Config>>, ui_tx: &broadcast::Sende
     let _ = ui_tx.send(());
 }
 
-pub fn toggle_autostart(config: &Arc<RwLock<Config>>, ui_tx: &broadcast::Sender<()>) {
+pub fn set_language(
+    config: &Arc<RwLock<Config>>,
+    lang: Language,
+    ui_tx: &broadcast::Sender<()>,
+) {
+    let result = {
+        let mut guard = match config.write() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        guard.device.language = lang.code().to_string();
+        if i18n::is_default_send_prefix(&guard.menu.send_prefix) {
+            guard.menu.send_prefix = "auto".to_string();
+        }
+        guard.save()
+    };
+
+    match result {
+        Ok(()) => info!("Zmieniono język interfejsu na: {}", lang.code()),
+        Err(e) => error!("Nie udało się zapisać języka w config.toml: {e}"),
+    }
+
+    let _ = ui_tx.send(());
+}
+
+pub fn toggle_autostart(
+    config: &Arc<RwLock<Config>>,
+    autostart_state: &AtomicBool,
+    ui_tx: &broadcast::Sender<()>,
+) {
     let currently_enabled = autostart::is_enabled();
     let target = !currently_enabled;
-    let notifications = config
+    let (notifications, tr) = config
         .read()
-        .map(|g| g.device.notifications)
-        .unwrap_or(true);
+        .map(|g| (g.device.notifications, g.tr()))
+        .unwrap_or((true, i18n::strings(Language::En)));
 
     match autostart::set_enabled(target) {
         Ok(()) => {
+            autostart_state.store(target, Ordering::Relaxed);
             if notifications {
                 let body = if target {
-                    "Włączono uruchamianie przy starcie systemu"
+                    tr.msg_autostart_enabled
                 } else {
-                    "Wyłączono uruchamianie przy starcie systemu"
+                    tr.msg_autostart_disabled
                 };
                 std::thread::spawn(move || send_notification("LanDrop", body));
             }
         }
         Err(e) => {
+            autostart_state.store(autostart::is_enabled(), Ordering::Relaxed);
             error!("Błąd przełączania autostartu: {e}");
             if notifications {
-                std::thread::spawn(move || send_notification("LanDrop – autostart", &e));
+                let title = tr.notif_autostart_title;
+                std::thread::spawn(move || send_notification(title, &e));
             }
         }
     }
@@ -342,22 +381,24 @@ pub fn reload_config(
                 Config::config_path().display()
             );
             if new_cfg.device.notifications {
-                std::thread::spawn(|| {
-                    send_notification("LanDrop", "Przeładowano plik config.toml");
+                let msg = new_cfg.tr().msg_config_reloaded;
+                std::thread::spawn(move || {
+                    send_notification("LanDrop", msg);
                 });
             }
             let _ = ui_tx.send(());
         }
         Err(e) => {
             error!("Nie udało się przeładować config.toml: {e}");
-            let notify = config
+            let (notify, tr) = config
                 .read()
-                .map(|g| g.device.notifications)
-                .unwrap_or(true);
+                .map(|g| (g.device.notifications, g.tr()))
+                .unwrap_or((true, i18n::strings(Language::En)));
             if notify {
-                let msg = format!("Błąd config.toml: {e}");
+                let title = tr.notif_config_error_title;
+                let msg = format!("{} {e}", tr.msg_config_error_prefix);
                 std::thread::spawn(move || {
-                    send_notification("LanDrop – błąd konfiguracji", &msg);
+                    send_notification(title, &msg);
                 });
             }
         }
@@ -377,7 +418,7 @@ pub fn load_icon_rgba(cfg: &Config) -> (Vec<u8>, u32, u32) {
             }
         }
     }
-    generate_fallback_icon(&cfg.theme.accent)
+    generate_fallback_icon()
 }
 
 fn load_custom_icon(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
@@ -433,7 +474,7 @@ fn load_custom_icon(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
 }
 
 /// Generuje wbudowaną minimalistyczną białą ikonę RGBA 44×44 (czysty biały symbol wysyłania na przezroczystym tle).
-pub fn generate_fallback_icon(_accent_hex: &str) -> (Vec<u8>, u32, u32) {
+pub fn generate_fallback_icon() -> (Vec<u8>, u32, u32) {
     let size: u32 = 44;
     let mut data = vec![0u8; (size * size * 4) as usize];
 
@@ -511,7 +552,7 @@ mod macos {
     enum TrayEvent {
         Menu(MenuEvent),
         Refresh,
-        ApplyShortcuts,
+        ReloadVisualsAndShortcuts,
         HotKeyId(u32),
         Shortcut(ShortcutAction),
         Quit,
@@ -528,6 +569,7 @@ mod macos {
         ToggleAutoClipboard,
         ToggleAutostart,
         ToggleAutoUpdate,
+        SetLanguage(Language),
         CheckUpdatesNow,
         OpenFolder,
         EditConfig,
@@ -547,12 +589,14 @@ mod macos {
         history_entries: &[HistoryEntry],
         autostart_enabled: bool,
     ) -> Result<(Menu, HashMap<MenuId, MacMenuAction>), String> {
+        let tr = cfg.tr();
+        let current_lang = cfg.language();
         let menu = Menu::new();
         let mut actions = HashMap::new();
 
         // 1. Urządzenia w sieci
         if peer_list.is_empty() {
-            let empty_item = MenuItem::new("Brak urządzeń w sieci", false, None);
+            let empty_item = MenuItem::new(tr.no_peers, false, None);
             menu.append(&empty_item)
                 .map_err(|e| format!("Błąd dodawania pozycji menu: {e}"))?;
         } else {
@@ -561,14 +605,14 @@ mod macos {
                 let sub = Submenu::new(label, true);
 
                 let send_files = MenuItem::new(
-                    with_shortcut_hint("Wyślij pliki...", cfg, &cfg.shortcuts.send_files),
+                    with_shortcut_hint(tr.send_files, cfg, &cfg.shortcuts.send_files),
                     true,
                     None,
                 );
                 actions.insert(send_files.id().clone(), MacMenuAction::SendFilesTo(peer.clone()));
 
                 let send_folder = MenuItem::new(
-                    with_shortcut_hint("Wyślij folder...", cfg, &cfg.shortcuts.send_folder),
+                    with_shortcut_hint(tr.send_folder, cfg, &cfg.shortcuts.send_folder),
                     true,
                     None,
                 );
@@ -578,11 +622,7 @@ mod macos {
                 );
 
                 let send_clip = MenuItem::new(
-                    with_shortcut_hint(
-                        "Wyślij schowek (tekst / obraz)",
-                        cfg,
-                        &cfg.shortcuts.send_clipboard,
-                    ),
+                    with_shortcut_hint(tr.send_clipboard, cfg, &cfg.shortcuts.send_clipboard),
                     true,
                     None,
                 );
@@ -605,15 +645,16 @@ mod macos {
             .map_err(|e| format!("Błąd dodawania separatora: {e}"))?;
 
         // 2. Ostatnie transfery
-        let hist_sub = Submenu::new("Ostatnie transfery", true);
+        let hist_sub = Submenu::new(tr.recent_transfers, true);
         if history_entries.is_empty() {
-            let empty = MenuItem::new("Brak ostatnich transferów", false, None);
+            let empty = MenuItem::new(tr.no_recent_transfers, false, None);
             hist_sub
                 .append(&empty)
                 .map_err(|e| format!("Błąd podmenu historii: {e}"))?;
         } else {
             for entry in history_entries.iter().take(10) {
-                let label = entry.menu_label(&format_bytes(entry.bytes));
+                let label =
+                    entry.menu_label(&format_bytes(entry.bytes), tr.history_image_prefix);
                 let item = MenuItem::new(label, true, None);
                 actions.insert(
                     item.id().clone(),
@@ -626,7 +667,7 @@ mod macos {
             hist_sub
                 .append(&PredefinedMenuItem::separator())
                 .map_err(|e| format!("Błąd separatora historii: {e}"))?;
-            let clear_item = MenuItem::new("Wyczyść historię", true, None);
+            let clear_item = MenuItem::new(tr.clear_history, true, None);
             actions.insert(clear_item.id().clone(), MacMenuAction::ClearHistory);
             hist_sub
                 .append(&clear_item)
@@ -636,10 +677,10 @@ mod macos {
             .map_err(|e| format!("Błąd dodawania historii do menu: {e}"))?;
 
         // 3. Ustawienia (wszystkie opcje zwinięte w jedno czyste podmenu)
-        let settings_sub = Submenu::new("Ustawienia", true);
+        let settings_sub = Submenu::new(tr.settings, true);
 
         let ask_item = CheckMenuItem::new(
-            "Pytaj gdzie zapisać po odebraniu",
+            tr.ask_save_location,
             true,
             cfg.device.ask_save_location,
             None,
@@ -650,7 +691,7 @@ mod macos {
             .map_err(|e| format!("Błąd dodawania opcji zapisu: {e}"))?;
 
         let clip_item = CheckMenuItem::new(
-            "Auto-kopiuj odebrany schowek",
+            tr.auto_clipboard,
             true,
             cfg.device.auto_clipboard,
             None,
@@ -661,7 +702,7 @@ mod macos {
             .map_err(|e| format!("Błąd dodawania opcji schowka: {e}"))?;
 
         let autostart_item = CheckMenuItem::new(
-            "Uruchamiaj przy starcie systemu",
+            tr.launch_at_login,
             true,
             autostart_enabled,
             None,
@@ -672,7 +713,7 @@ mod macos {
             .map_err(|e| format!("Błąd dodawania opcji autostartu: {e}"))?;
 
         let autoupdate_item = CheckMenuItem::new(
-            "Automatyczne aktualizacje",
+            tr.auto_updates,
             true,
             cfg.updates.auto_update,
             None,
@@ -682,12 +723,41 @@ mod macos {
             .append(&autoupdate_item)
             .map_err(|e| format!("Błąd dodawania opcji aktualizacji: {e}"))?;
 
+        // Podmenu wyboru języka
+        let lang_sub = Submenu::new(tr.language_menu, true);
+        let detected_name = i18n::detect_system_language().native_name();
+        let auto_lang_item = CheckMenuItem::new(
+            format!("{} ({detected_name})", tr.language_auto),
+            true,
+            current_lang == Language::Auto,
+            None,
+        );
+        actions.insert(
+            auto_lang_item.id().clone(),
+            MacMenuAction::SetLanguage(Language::Auto),
+        );
+        lang_sub
+            .append(&auto_lang_item)
+            .and_then(|_| lang_sub.append(&PredefinedMenuItem::separator()))
+            .map_err(|e| format!("Błąd podmenu języków: {e}"))?;
+
+        for lang in Language::ALL {
+            let item = CheckMenuItem::new(lang.native_name(), true, current_lang == lang, None);
+            actions.insert(item.id().clone(), MacMenuAction::SetLanguage(lang));
+            lang_sub
+                .append(&item)
+                .map_err(|e| format!("Błąd dodawania języka do menu: {e}"))?;
+        }
+        settings_sub
+            .append(&lang_sub)
+            .map_err(|e| format!("Błąd dodawania podmenu języków: {e}"))?;
+
         settings_sub
             .append(&PredefinedMenuItem::separator())
             .map_err(|e| format!("Błąd separatora ustawień: {e}"))?;
 
         let change_dir_item = MenuItem::new(
-            format!("Zmień folder zapisu ({})...", cfg.device.download_dir),
+            format!("{} ({})...", tr.change_save_folder, cfg.device.download_dir),
             true,
             None,
         );
@@ -697,7 +767,7 @@ mod macos {
             .map_err(|e| format!("Błąd dodawania zmiany folderu: {e}"))?;
 
         if cfg.menu.show_open_folder {
-            let open_item = MenuItem::new("Otwórz folder pobranych", true, None);
+            let open_item = MenuItem::new(tr.open_downloads_folder, true, None);
             actions.insert(open_item.id().clone(), MacMenuAction::OpenFolder);
             settings_sub
                 .append(&open_item)
@@ -708,20 +778,20 @@ mod macos {
             .append(&PredefinedMenuItem::separator())
             .map_err(|e| format!("Błąd separatora ustawień: {e}"))?;
 
-        let edit_cfg_item = MenuItem::new("Edytuj config (skróty, ustawienia)", true, None);
+        let edit_cfg_item = MenuItem::new(tr.edit_config, true, None);
         actions.insert(edit_cfg_item.id().clone(), MacMenuAction::EditConfig);
         settings_sub
             .append(&edit_cfg_item)
             .map_err(|e| format!("Błąd dodawania edycji configu: {e}"))?;
 
-        let reload_item = MenuItem::new("Przeładuj config", true, None);
+        let reload_item = MenuItem::new(tr.reload_config, true, None);
         actions.insert(reload_item.id().clone(), MacMenuAction::ReloadConfig);
         settings_sub
             .append(&reload_item)
             .map_err(|e| format!("Błąd dodawania pozycji przeładowania: {e}"))?;
 
         let check_update_item = MenuItem::new(
-            format!("Sprawdź aktualizacje (v{})", env!("CARGO_PKG_VERSION")),
+            format!("{} (v{})", tr.check_updates, env!("CARGO_PKG_VERSION")),
             true,
             None,
         );
@@ -737,7 +807,7 @@ mod macos {
             .map_err(|e| format!("Błąd dodawania separatora: {e}"))?;
 
         // 4. Zakończ
-        let quit_item = MenuItem::new("Zakończ", true, None);
+        let quit_item = MenuItem::new(tr.quit, true, None);
         actions.insert(quit_item.id().clone(), MacMenuAction::Quit);
         menu.append(&quit_item)
             .map_err(|e| format!("Błąd dodawania pozycji zakończenia: {e}"))?;
@@ -802,11 +872,13 @@ mod macos {
         let initial_cfg = transfer_ctx.config_snapshot();
         let initial_peers = sorted_peers(&peers);
         let initial_hist = transfer_ctx.history.list();
+        let autostart_state = Arc::new(AtomicBool::new(autostart::is_enabled()));
+        let mut last_icon_path = initial_cfg.theme.icon_path.clone();
         let (initial_menu, mut actions) = build_menu(
             &initial_cfg,
             &initial_peers,
             &initial_hist,
-            autostart::is_enabled(),
+            autostart_state.load(Ordering::Relaxed),
         )?;
         let initial_icon = build_tray_icon(&initial_cfg)?;
 
@@ -841,7 +913,12 @@ mod macos {
                     let peer_list = sorted_peers(&peers);
                     let hist = transfer_ctx.history.list();
 
-                    match build_menu(&cfg, &peer_list, &hist, autostart::is_enabled()) {
+                    match build_menu(
+                        &cfg,
+                        &peer_list,
+                        &hist,
+                        autostart_state.load(Ordering::Relaxed),
+                    ) {
                         Ok((new_menu, new_actions)) => {
                             actions = new_actions;
                             if let Some(ref tray) = tray_icon {
@@ -850,11 +927,14 @@ mod macos {
                                     "LanDrop – {}",
                                     cfg.device.name
                                 )));
-                                if let Ok(icon) = build_tray_icon(&cfg) {
-                                    if cfg.resolved_icon_path().is_none() {
-                                        let _ = tray.set_icon_templated(Some(icon));
-                                    } else {
-                                        let _ = tray.set_icon(Some(icon));
+                                if cfg.theme.icon_path != last_icon_path {
+                                    last_icon_path = cfg.theme.icon_path.clone();
+                                    if let Ok(icon) = build_tray_icon(&cfg) {
+                                        if cfg.resolved_icon_path().is_none() {
+                                            let _ = tray.set_icon_templated(Some(icon));
+                                        } else {
+                                            let _ = tray.set_icon(Some(icon));
+                                        }
                                     }
                                 }
                             }
@@ -862,9 +942,20 @@ mod macos {
                         Err(e) => error!("Błąd odświeżania menu macOS: {e}"),
                     }
                 }
-                Event::UserEvent(TrayEvent::ApplyShortcuts) => {
-                    let sc = transfer_ctx.config_snapshot().shortcuts;
-                    shortcuts.apply(&sc);
+                Event::UserEvent(TrayEvent::ReloadVisualsAndShortcuts) => {
+                    let cfg = transfer_ctx.config_snapshot();
+                    shortcuts.apply(&cfg.shortcuts);
+                    autostart_state.store(autostart::is_enabled(), Ordering::Relaxed);
+                    last_icon_path = cfg.theme.icon_path.clone();
+                    if let Some(ref tray) = tray_icon
+                        && let Ok(icon) = build_tray_icon(&cfg)
+                    {
+                        if cfg.resolved_icon_path().is_none() {
+                            let _ = tray.set_icon_templated(Some(icon));
+                        } else {
+                            let _ = tray.set_icon(Some(icon));
+                        }
+                    }
                 }
                 Event::UserEvent(TrayEvent::HotKeyId(id)) => {
                     if let Some(action) = shortcuts.resolve_id(id) {
@@ -931,10 +1022,17 @@ mod macos {
                                 );
                             }
                             MacMenuAction::ToggleAutostart => {
-                                toggle_autostart(&transfer_ctx.config, &transfer_ctx.ui_tx);
+                                toggle_autostart(
+                                    &transfer_ctx.config,
+                                    &autostart_state,
+                                    &transfer_ctx.ui_tx,
+                                );
                             }
                             MacMenuAction::ToggleAutoUpdate => {
                                 toggle_auto_update(&transfer_ctx.config, &transfer_ctx.ui_tx);
+                            }
+                            MacMenuAction::SetLanguage(lang) => {
+                                set_language(&transfer_ctx.config, *lang, &transfer_ctx.ui_tx);
                             }
                             MacMenuAction::CheckUpdatesNow => {
                                 let cfg = transfer_ctx.config.clone();
@@ -958,7 +1056,7 @@ mod macos {
                                     &port_tx,
                                     &transfer_ctx.ui_tx,
                                     move || {
-                                        let _ = p.send_event(TrayEvent::ApplyShortcuts);
+                                        let _ = p.send_event(TrayEvent::ReloadVisualsAndShortcuts);
                                     },
                                 );
                             }
@@ -992,11 +1090,15 @@ mod linux {
     struct LandropKsniTray {
         rt_handle: tokio::runtime::Handle,
         transfer_ctx: TransferContext,
+        peers: PeerMap,
         discovery: Arc<DiscoveryHandle>,
         port_tx: watch::Sender<u16>,
         restart_flag: Arc<AtomicBool>,
         shutdown_tx: watch::Sender<bool>,
+        autostart_state: Arc<AtomicBool>,
+        icon_dirty: Arc<AtomicBool>,
         shortcuts: Arc<Mutex<GlobalShortcutController>>,
+        wayland_portal_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
         snapshot_config: Config,
         snapshot_peers: Vec<Peer>,
         snapshot_history: Vec<HistoryEntry>,
@@ -1038,16 +1140,17 @@ mod linux {
         }
 
         fn tool_tip(&self) -> ksni::ToolTip {
+            let tr = self.snapshot_config.tr();
             let count = self.snapshot_peers.len();
             let desc = if count == 0 {
                 format!(
-                    "{} • brak urządzeń w sieci",
-                    self.snapshot_config.device.name
+                    "{} • {}",
+                    self.snapshot_config.device.name, tr.tooltip_no_peers
                 )
             } else {
                 format!(
-                    "{} • wykryte urządzenia: {count}",
-                    self.snapshot_config.device.name
+                    "{} • {} {count}",
+                    self.snapshot_config.device.name, tr.tooltip_peers_count
                 )
             };
             ksni::ToolTip {
@@ -1064,13 +1167,15 @@ mod linux {
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::*;
 
+            let tr = self.snapshot_config.tr();
+            let current_lang = self.snapshot_config.language();
             let mut items: Vec<MenuItem<Self>> = Vec::new();
 
             // 1. Urządzenia w sieci
             if self.snapshot_peers.is_empty() {
                 items.push(
                     StandardItem {
-                        label: "Brak urządzeń w sieci".to_string(),
+                        label: escape_dbusmenu(tr.no_peers),
                         enabled: false,
                         ..Default::default()
                     }
@@ -1090,7 +1195,7 @@ mod linux {
                             submenu: vec![
                                 StandardItem {
                                     label: escape_dbusmenu(&with_shortcut_hint(
-                                        "Wyślij pliki...",
+                                        tr.send_files,
                                         &self.snapshot_config,
                                         &self.snapshot_config.shortcuts.send_files,
                                     )),
@@ -1107,7 +1212,7 @@ mod linux {
                                 .into(),
                                 StandardItem {
                                     label: escape_dbusmenu(&with_shortcut_hint(
-                                        "Wyślij folder...",
+                                        tr.send_folder,
                                         &self.snapshot_config,
                                         &self.snapshot_config.shortcuts.send_folder,
                                     )),
@@ -1124,7 +1229,7 @@ mod linux {
                                 .into(),
                                 StandardItem {
                                     label: escape_dbusmenu(&with_shortcut_hint(
-                                        "Wyślij schowek (tekst / obraz)",
+                                        tr.send_clipboard,
                                         &self.snapshot_config,
                                         &self.snapshot_config.shortcuts.send_clipboard,
                                     )),
@@ -1154,7 +1259,7 @@ mod linux {
             if self.snapshot_history.is_empty() {
                 hist_items.push(
                     StandardItem {
-                        label: "Brak ostatnich transferów".to_string(),
+                        label: escape_dbusmenu(tr.no_recent_transfers),
                         enabled: false,
                         ..Default::default()
                     }
@@ -1162,7 +1267,10 @@ mod linux {
                 );
             } else {
                 for entry in self.snapshot_history.iter().take(10) {
-                    let label = escape_dbusmenu(&entry.menu_label(&format_bytes(entry.bytes)));
+                    let label = escape_dbusmenu(&entry.menu_label(
+                        &format_bytes(entry.bytes),
+                        tr.history_image_prefix,
+                    ));
                     let entry_clone = entry.clone();
                     hist_items.push(
                         StandardItem {
@@ -1183,7 +1291,7 @@ mod linux {
                 hist_items.push(MenuItem::Separator);
                 hist_items.push(
                     StandardItem {
-                        label: "Wyczyść historię".to_string(),
+                        label: escape_dbusmenu(tr.clear_history),
                         icon_name: "edit-clear".to_string(),
                         activate: Box::new(|this: &mut Self, _| {
                             this.transfer_ctx.history.clear();
@@ -1197,7 +1305,7 @@ mod linux {
 
             items.push(
                 Submenu {
-                    label: "Ostatnie transfery".to_string(),
+                    label: escape_dbusmenu(tr.recent_transfers),
                     icon_name: "document-open-recent".to_string(),
                     submenu: hist_items,
                     ..Default::default()
@@ -1205,10 +1313,46 @@ mod linux {
                 .into(),
             );
 
+            // Podmenu wyboru języka
+            let detected_name = i18n::detect_system_language().native_name();
+            let mut lang_items: Vec<MenuItem<Self>> = vec![
+                CheckmarkItem {
+                    label: escape_dbusmenu(&format!("{} ({detected_name})", tr.language_auto)),
+                    checked: current_lang == Language::Auto,
+                    activate: Box::new(|this: &mut Self, _| {
+                        set_language(
+                            &this.transfer_ctx.config,
+                            Language::Auto,
+                            &this.transfer_ctx.ui_tx,
+                        );
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                MenuItem::Separator,
+            ];
+            for lang in Language::ALL {
+                lang_items.push(
+                    CheckmarkItem {
+                        label: escape_dbusmenu(lang.native_name()),
+                        checked: current_lang == lang,
+                        activate: Box::new(move |this: &mut Self, _| {
+                            set_language(
+                                &this.transfer_ctx.config,
+                                lang,
+                                &this.transfer_ctx.ui_tx,
+                            );
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+
             // 3. Ustawienia (wszystkie opcje zwinięte w jedno czyste podmenu)
             let mut settings_items: Vec<MenuItem<Self>> = vec![
                 CheckmarkItem {
-                    label: "Pytaj gdzie zapisać po odebraniu".to_string(),
+                    label: escape_dbusmenu(tr.ask_save_location),
                     checked: self.snapshot_config.device.ask_save_location,
                     activate: Box::new(|this: &mut Self, _| {
                         toggle_ask_save_location(
@@ -1220,7 +1364,7 @@ mod linux {
                 }
                 .into(),
                 CheckmarkItem {
-                    label: "Auto-kopiuj odebrany schowek".to_string(),
+                    label: escape_dbusmenu(tr.auto_clipboard),
                     checked: self.snapshot_config.device.auto_clipboard,
                     activate: Box::new(|this: &mut Self, _| {
                         toggle_auto_clipboard(
@@ -1232,16 +1376,20 @@ mod linux {
                 }
                 .into(),
                 CheckmarkItem {
-                    label: "Uruchamiaj przy starcie systemu".to_string(),
+                    label: escape_dbusmenu(tr.launch_at_login),
                     checked: self.snapshot_autostart,
                     activate: Box::new(|this: &mut Self, _| {
-                        toggle_autostart(&this.transfer_ctx.config, &this.transfer_ctx.ui_tx);
+                        toggle_autostart(
+                            &this.transfer_ctx.config,
+                            &this.autostart_state,
+                            &this.transfer_ctx.ui_tx,
+                        );
                     }),
                     ..Default::default()
                 }
                 .into(),
                 CheckmarkItem {
-                    label: "Automatyczne aktualizacje".to_string(),
+                    label: escape_dbusmenu(tr.auto_updates),
                     checked: self.snapshot_config.updates.auto_update,
                     activate: Box::new(|this: &mut Self, _| {
                         toggle_auto_update(&this.transfer_ctx.config, &this.transfer_ctx.ui_tx);
@@ -1249,11 +1397,18 @@ mod linux {
                     ..Default::default()
                 }
                 .into(),
+                Submenu {
+                    label: escape_dbusmenu(tr.language_menu),
+                    icon_name: "preferences-desktop-locale".to_string(),
+                    submenu: lang_items,
+                    ..Default::default()
+                }
+                .into(),
                 MenuItem::Separator,
                 StandardItem {
                     label: escape_dbusmenu(&format!(
-                        "Zmień folder zapisu ({})...",
-                        self.snapshot_config.device.download_dir
+                        "{} ({})...",
+                        tr.change_save_folder, self.snapshot_config.device.download_dir
                     )),
                     icon_name: "folder-new".to_string(),
                     activate: Box::new(|this: &mut Self, _| {
@@ -1271,7 +1426,7 @@ mod linux {
             if self.snapshot_config.menu.show_open_folder {
                 settings_items.push(
                     StandardItem {
-                        label: "Otwórz folder pobranych".to_string(),
+                        label: escape_dbusmenu(tr.open_downloads_folder),
                         icon_name: "folder-download".to_string(),
                         activate: Box::new(|this: &mut Self, _| {
                             open_download_folder(&this.snapshot_config);
@@ -1285,7 +1440,7 @@ mod linux {
             settings_items.push(MenuItem::Separator);
             settings_items.push(
                 StandardItem {
-                    label: "Edytuj config (skróty, ustawienia)".to_string(),
+                    label: escape_dbusmenu(tr.edit_config),
                     icon_name: "document-edit".to_string(),
                     activate: Box::new(|_this: &mut Self, _| {
                         open_config_file();
@@ -1296,19 +1451,47 @@ mod linux {
             );
             settings_items.push(
                 StandardItem {
-                    label: "Przeładuj config".to_string(),
+                    label: escape_dbusmenu(tr.reload_config),
                     icon_name: "view-refresh".to_string(),
                     activate: Box::new(|this: &mut Self, _| {
                         let sc_lock = this.shortcuts.clone();
+                        let portal_lock = this.wayland_portal_task.clone();
                         let cfg_ref = this.transfer_ctx.config.clone();
+                        let rt = this.rt_handle.clone();
+                        let peers_c = this.peers.clone();
+                        let ctx_c = this.transfer_ctx.clone();
+                        let autostart_state = this.autostart_state.clone();
+                        let icon_dirty = this.icon_dirty.clone();
                         reload_config(
                             &this.transfer_ctx.config,
                             &this.discovery,
                             &this.port_tx,
                             &this.transfer_ctx.ui_tx,
                             move || {
-                                if let (Ok(mut sc), Ok(cfg)) = (sc_lock.lock(), cfg_ref.read()) {
-                                    sc.apply(&cfg.shortcuts);
+                                autostart_state.store(autostart::is_enabled(), Ordering::Relaxed);
+                                icon_dirty.store(true, Ordering::Relaxed);
+                                if let Ok(cfg) = cfg_ref.read() {
+                                    if let Ok(mut sc) = sc_lock.lock() {
+                                        sc.apply(&cfg.shortcuts);
+                                    }
+                                    if let Ok(mut slot) = portal_lock.lock() {
+                                        if let Some(handle) = slot.take() {
+                                            handle.abort();
+                                        }
+                                        let rt_p = rt.clone();
+                                        let peers_p = peers_c.clone();
+                                        let ctx_p = ctx_c.clone();
+                                        *slot = crate::shortcuts::spawn_wayland_portal_shortcuts(
+                                            &rt,
+                                            cfg.shortcuts.clone(),
+                                            cfg.language(),
+                                            move |action| {
+                                                dispatch_shortcut_action(
+                                                    action, &rt_p, &peers_p, &ctx_p,
+                                                );
+                                            },
+                                        );
+                                    }
                                 }
                             },
                         );
@@ -1319,7 +1502,11 @@ mod linux {
             );
             settings_items.push(
                 StandardItem {
-                    label: format!("Sprawdź aktualizacje (v{})", env!("CARGO_PKG_VERSION")),
+                    label: escape_dbusmenu(&format!(
+                        "{} (v{})",
+                        tr.check_updates,
+                        env!("CARGO_PKG_VERSION")
+                    )),
                     icon_name: "system-software-update".to_string(),
                     activate: Box::new(|this: &mut Self, _| {
                         let cfg = this.transfer_ctx.config.clone();
@@ -1336,7 +1523,7 @@ mod linux {
 
             items.push(
                 Submenu {
-                    label: "Ustawienia".to_string(),
+                    label: escape_dbusmenu(tr.settings),
                     icon_name: "configure".to_string(),
                     submenu: settings_items,
                     ..Default::default()
@@ -1349,7 +1536,7 @@ mod linux {
             // 4. Zakończ
             items.push(
                 StandardItem {
-                    label: "Zakończ".to_string(),
+                    label: escape_dbusmenu(tr.quit),
                     icon_name: "application-exit".to_string(),
                     activate: Box::new(|this: &mut Self, _| {
                         let _ = this.shutdown_tx.send(true);
@@ -1394,18 +1581,20 @@ mod linux {
             });
         }
 
-        {
+        let wayland_portal_task = {
             let rt_p = rt_handle.clone();
             let peers_p = peers.clone();
             let ctx_p = transfer_ctx.clone();
-            crate::shortcuts::spawn_wayland_portal_shortcuts(
+            let handle = crate::shortcuts::spawn_wayland_portal_shortcuts(
                 &rt_handle,
                 initial_cfg.shortcuts.clone(),
+                initial_cfg.language(),
                 move |action| {
                     dispatch_shortcut_action(action, &rt_p, &peers_p, &ctx_p);
                 },
             );
-        }
+            Arc::new(Mutex::new(handle))
+        };
 
         {
             let rt_i = rt_handle.clone();
@@ -1419,6 +1608,9 @@ mod linux {
         let mut ui_rx = transfer_ctx.ui_tx.subscribe();
         let mut shutdown_rx = shutdown_tx.subscribe();
         let rt_clone = rt_handle.clone();
+        let autostart_state = Arc::new(AtomicBool::new(autostart::is_enabled()));
+        let icon_dirty = Arc::new(AtomicBool::new(false));
+        let mut last_icon_path = initial_cfg.theme.icon_path.clone();
 
         rt_handle.block_on(async move {
             let initial_peers = sorted_peers(&peers);
@@ -1428,15 +1620,19 @@ mod linux {
             let tray = LandropKsniTray {
                 rt_handle: rt_clone,
                 transfer_ctx: transfer_ctx.clone(),
+                peers: peers.clone(),
                 discovery,
                 port_tx,
                 restart_flag,
                 shutdown_tx,
+                autostart_state: autostart_state.clone(),
+                icon_dirty: icon_dirty.clone(),
                 shortcuts,
+                wayland_portal_task: wayland_portal_task.clone(),
                 snapshot_config: initial_cfg,
                 snapshot_peers: initial_peers,
                 snapshot_history: initial_history,
-                snapshot_autostart: autostart::is_enabled(),
+                snapshot_autostart: autostart_state.load(Ordering::Relaxed),
                 snapshot_icon: initial_icon,
             };
 
@@ -1461,18 +1657,33 @@ mod linux {
                     let new_cfg = transfer_ctx.config_snapshot();
                     let new_peers = sorted_peers(&peers);
                     let new_history = transfer_ctx.history.list();
-                    let new_autostart = autostart::is_enabled();
-                    let new_icon = LandropKsniTray::build_ksni_icon(&new_cfg);
+                    let new_autostart = autostart_state.load(Ordering::Relaxed);
+                    let rebuild_icon = icon_dirty.swap(false, Ordering::Relaxed)
+                        || new_cfg.theme.icon_path != last_icon_path;
+                    let new_icon = if rebuild_icon {
+                        last_icon_path = new_cfg.theme.icon_path.clone();
+                        Some(LandropKsniTray::build_ksni_icon(&new_cfg))
+                    } else {
+                        None
+                    };
                     let _ = handle
                         .update(move |t: &mut LandropKsniTray| {
                             t.snapshot_config = new_cfg;
                             t.snapshot_peers = new_peers;
                             t.snapshot_history = new_history;
                             t.snapshot_autostart = new_autostart;
-                            t.snapshot_icon = new_icon;
+                            if let Some(icon) = new_icon {
+                                t.snapshot_icon = icon;
+                            }
                         })
                         .await;
                 }
+            }
+
+            if let Ok(mut slot) = wayland_portal_task.lock()
+                && let Some(portal_handle) = slot.take()
+            {
+                portal_handle.abort();
             }
 
             info!("Zamykanie zasobnika systemowego Linux...");
@@ -1489,7 +1700,7 @@ mod tests {
 
     #[test]
     fn fallback_icon_dimensions_and_color() {
-        let (rgba, w, h) = generate_fallback_icon("#ffffff");
+        let (rgba, w, h) = generate_fallback_icon();
         assert_eq!(w, 44);
         assert_eq!(h, 44);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
@@ -1504,6 +1715,7 @@ mod tests {
     #[test]
     fn formats_peer_label_with_and_without_ip() {
         let mut cfg = Config::default();
+        cfg.device.language = "pl".to_string();
         let peer = Peer {
             fullname: "Mac-mini._landrop._tcp.local.".to_string(),
             name: "Mac-mini".to_string(),
@@ -1512,10 +1724,12 @@ mod tests {
             version: None,
         };
         assert_eq!(format_peer_label(&peer, &cfg), "Wyślij do: Mac-mini");
+        cfg.device.language = "en".to_string();
+        assert_eq!(format_peer_label(&peer, &cfg), "Send to: Mac-mini");
         cfg.menu.show_ip = true;
         assert_eq!(
             format_peer_label(&peer, &cfg),
-            "Wyślij do: Mac-mini (192.168.1.10)"
+            "Send to: Mac-mini (192.168.1.10)"
         );
     }
 }
