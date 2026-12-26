@@ -2,7 +2,6 @@ mod client;
 mod clipboard;
 mod config;
 mod discovery;
-mod gui;
 mod history;
 mod server;
 mod shortcuts;
@@ -28,7 +27,7 @@ fn init_logging() {
 }
 
 fn main() {
-    // Obsługa subkomend CLI (np. `landrop toggle`, `landrop send-clipboard`, `landrop send-files`)
+    // Obsługa subkomend CLI (np. `landrop send-files`, `landrop send-folder`, `landrop send-clipboard`)
     match shortcuts::try_handle_cli_args() {
         Ok(true) => return,
         Ok(false) => {}
@@ -115,8 +114,8 @@ fn main() {
         ui_tx,
     };
 
-    // Główna pętla GUI (Drop Zone) + zasobnik + globalne skróty na głównym wątku
-    let gui_result = gui::run_app(
+    // Główna pętla zasobnika systemowego / paska menu na głównym wątku (bez osobnych okien)
+    let tray_result = tray::run_tray(
         runtime.handle().clone(),
         transfer_ctx,
         peers,
@@ -125,15 +124,14 @@ fn main() {
         shutdown_tx.clone(),
     );
 
-    // Centralne czyste zamykanie mDNS i serwera HTTP (wykona się nawet przy błędzie GUI)
     let _ = shutdown_tx.send(true);
     discovery.shutdown();
     runtime.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), server_handle).await;
     });
 
-    if let Err(e) = gui_result {
-        error!("Błąd aplikacji GUI/zasobnika: {e}");
+    if let Err(e) = tray_result {
+        error!("Błąd zasobnika systemowego: {e}");
         std::process::exit(1);
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "landrop"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Lekka, minimalistyczna aplikacja peer-to-peer do przesyłania plików, folderów i schowka w sieci lokalnej (LAN)"
 license = "MIT"
@@ -27,13 +27,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 percent-encoding = "2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 resvg = { version = "0.51", default-features = false }
-egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
-egui-winit = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
-egui_glow = { version = "0.38", features = ["winit"] }
-winit = "0.30"
-glutin = "0.32"
-glutin-winit = "0.5"
-raw-window-handle = "0.6"
 global-hotkey = "0.11"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -44,6 +37,7 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "glob
 [target.'cfg(target_os = "macos")'.dependencies]
 tray-icon = "0.29"
 muda = "0.22"
+tao = "0.38"
 
 [profile.release]
 opt-level = "s"

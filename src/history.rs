@@ -79,15 +79,6 @@ impl HistoryEntry {
         }
     }
 
-    pub fn kind_badge(&self) -> &'static str {
-        match self.kind {
-            TransferKind::File => "Plik",
-            TransferKind::Folder => "Folder",
-            TransferKind::ClipboardText => "Schowek",
-            TransferKind::ClipboardImage => "Obraz",
-        }
-    }
-
     pub fn menu_label(&self, formatted_size: &str) -> String {
         let preview = truncate_chars(&self.name, 28);
         match self.kind {

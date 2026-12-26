@@ -11,25 +11,16 @@ auth_token = ""                    # opcjonalny wspólny token (ustaw taki sam n
 notifications = true
 
 [theme]
-mode = "dark"                      # "dark" | "light"
 icon_path = ""                     # ścieżka do własnej ikony SVG/PNG (puste = wbudowana)
-background = "#18181b"
-opacity = 0.94
-blur = true
-accent = "#3b82f6"
-text = "#f4f4f5"
-border = "#27272a"
-corner_radius = 12
-font_size = 13
+accent = "#3b82f6"                 # kolor akcentu wbudowanej ikony zasobnika
 
 [menu]
 show_ip = false
 show_open_folder = true
 send_prefix = "Wyślij do:"
-always_on_top = false
 
 [shortcuts]
 enabled = true
-open_drop_zone = "CmdOrCtrl+Shift+D"
-send_clipboard = "CmdOrCtrl+Shift+V"
 send_files = "CmdOrCtrl+Shift+F"
+send_folder = "CmdOrCtrl+Shift+D"
+send_clipboard = "CmdOrCtrl+Shift+V"

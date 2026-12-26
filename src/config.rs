@@ -28,16 +28,8 @@ pub struct DeviceConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ThemeConfig {
-    pub mode: String,
     pub icon_path: String,
-    pub background: String,
-    pub opacity: f32,
-    pub blur: bool,
     pub accent: String,
-    pub text: String,
-    pub border: String,
-    pub corner_radius: u32,
-    pub font_size: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -46,16 +38,15 @@ pub struct MenuConfig {
     pub show_ip: bool,
     pub show_open_folder: bool,
     pub send_prefix: String,
-    pub always_on_top: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ShortcutsConfig {
     pub enabled: bool,
-    pub open_drop_zone: String,
-    pub send_clipboard: String,
     pub send_files: String,
+    pub send_folder: String,
+    pub send_clipboard: String,
 }
 
 impl Default for DeviceConfig {
@@ -75,16 +66,8 @@ impl Default for DeviceConfig {
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            mode: "dark".to_string(),
             icon_path: String::new(),
-            background: "#18181b".to_string(),
-            opacity: 0.94,
-            blur: true,
             accent: "#3b82f6".to_string(),
-            text: "#f4f4f5".to_string(),
-            border: "#27272a".to_string(),
-            corner_radius: 12,
-            font_size: 13,
         }
     }
 }
@@ -95,7 +78,6 @@ impl Default for MenuConfig {
             show_ip: false,
             show_open_folder: true,
             send_prefix: "Wyślij do:".to_string(),
-            always_on_top: false,
         }
     }
 }
@@ -104,9 +86,9 @@ impl Default for ShortcutsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            open_drop_zone: "CmdOrCtrl+Shift+D".to_string(),
-            send_clipboard: "CmdOrCtrl+Shift+V".to_string(),
             send_files: "CmdOrCtrl+Shift+F".to_string(),
+            send_folder: "CmdOrCtrl+Shift+D".to_string(),
+            send_clipboard: "CmdOrCtrl+Shift+V".to_string(),
         }
     }
 }
@@ -245,28 +227,19 @@ auth_token = "{auth_token}"                # opcjonalny wspólny token (pusty = 
 notifications = {notifications}
 
 [theme]
-mode = "{mode}"                  # "dark" | "light" | "system"
 icon_path = "{icon_path}"                 # ścieżka do własnej ikony SVG/PNG (puste = wbudowana)
-background = "{background}"
-opacity = {opacity}
-blur = {blur}
-accent = "{accent}"
-text = "{text}"
-border = "{border}"
-corner_radius = {corner_radius}
-font_size = {font_size}
+accent = "{accent}"               # kolor akcentu wbudowanej ikony zasobnika
 
 [menu]
 show_ip = {show_ip}
 show_open_folder = {show_open_folder}
 send_prefix = "{send_prefix}"
-always_on_top = {always_on_top}
 
 [shortcuts]
 enabled = {shortcuts_enabled}
-open_drop_zone = "{open_drop_zone}"   # otwórz/ukryj okno Drop Zone
-send_clipboard = "{send_clipboard}"   # wyślij schowek do ostatniego/domyślnego urządzenia
-send_files = "{send_files}"       # otwórz okno wyboru plików do wysłania
+send_files = "{send_files}"       # wyślij pliki do ostatniego/domyślnego urządzenia
+send_folder = "{send_folder}"      # wyślij cały folder do ostatniego/domyślnego urządzenia
+send_clipboard = "{send_clipboard}"   # wyślij schowek (tekst/obraz) do ostatniego/domyślnego urządzenia
 "#,
             name = escape_toml_str(&self.device.name),
             port = self.device.port,
@@ -275,24 +248,15 @@ send_files = "{send_files}"       # otwórz okno wyboru plików do wysłania
             auto_clipboard = self.device.auto_clipboard,
             auth_token = escape_toml_str(&self.device.auth_token),
             notifications = self.device.notifications,
-            mode = escape_toml_str(&self.theme.mode),
             icon_path = escape_toml_str(&self.theme.icon_path),
-            background = escape_toml_str(&self.theme.background),
-            opacity = self.theme.opacity,
-            blur = self.theme.blur,
             accent = escape_toml_str(&self.theme.accent),
-            text = escape_toml_str(&self.theme.text),
-            border = escape_toml_str(&self.theme.border),
-            corner_radius = self.theme.corner_radius,
-            font_size = self.theme.font_size,
             show_ip = self.menu.show_ip,
             show_open_folder = self.menu.show_open_folder,
             send_prefix = escape_toml_str(&self.menu.send_prefix),
-            always_on_top = self.menu.always_on_top,
             shortcuts_enabled = self.shortcuts.enabled,
-            open_drop_zone = escape_toml_str(&self.shortcuts.open_drop_zone),
-            send_clipboard = escape_toml_str(&self.shortcuts.send_clipboard),
             send_files = escape_toml_str(&self.shortcuts.send_files),
+            send_folder = escape_toml_str(&self.shortcuts.send_folder),
+            send_clipboard = escape_toml_str(&self.shortcuts.send_clipboard),
         )
     }
 }
@@ -356,12 +320,13 @@ name = "Test-Mac"
         assert!(!parsed.device.ask_save_location);
         assert!(parsed.device.auto_clipboard);
         assert!(parsed.device.notifications);
-        assert_eq!(parsed.theme.mode, "dark");
         assert_eq!(parsed.menu.send_prefix, "Wyślij do:");
         assert!(parsed.menu.show_open_folder);
         assert!(!parsed.menu.show_ip);
         assert!(parsed.shortcuts.enabled);
-        assert_eq!(parsed.shortcuts.open_drop_zone, "CmdOrCtrl+Shift+D");
+        assert_eq!(parsed.shortcuts.send_files, "CmdOrCtrl+Shift+F");
+        assert_eq!(parsed.shortcuts.send_folder, "CmdOrCtrl+Shift+D");
+        assert_eq!(parsed.shortcuts.send_clipboard, "CmdOrCtrl+Shift+V");
     }
 
     #[test]

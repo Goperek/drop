@@ -1,12 +1,43 @@
-use crate::client::{format_bytes, send_notification};
+use crate::client::{self, TransferContext, format_bytes, send_notification};
 use crate::config::{Config, collapse_tilde};
 use crate::discovery::{DiscoveryHandle, Peer, PeerMap, sorted_peers};
-use crate::history::{HistoryEntry, TransferHistory};
+use crate::history::{HistoryEntry, TransferHistory, activate_history_entry};
+use crate::shortcuts::{GlobalShortcutController, ShortcutAction, display_shortcut};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, RwLock};
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
+
+/// Uruchamia główną pętlę zasobnika systemowego / paska menu (bez osobnych okien).
+pub fn run_tray(
+    rt_handle: tokio::runtime::Handle,
+    transfer_ctx: TransferContext,
+    peers: PeerMap,
+    discovery: Arc<DiscoveryHandle>,
+    port_tx: watch::Sender<u16>,
+    shutdown_tx: watch::Sender<bool>,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::run(rt_handle, transfer_ctx, peers, discovery, port_tx, shutdown_tx)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(rt_handle, transfer_ctx, peers, discovery, port_tx, shutdown_tx)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (transfer_ctx, peers, discovery, port_tx);
+        let mut shutdown_rx = shutdown_tx.subscribe();
+        rt_handle.block_on(async move {
+            let _ = shutdown_rx.wait_for(|v| *v).await;
+        });
+        Ok(())
+    }
+}
 
 pub fn format_peer_label(peer: &Peer, cfg: &Config) -> String {
     let prefix = cfg.menu.send_prefix.trim();
@@ -23,20 +54,21 @@ pub fn format_peer_label(peer: &Peer, cfg: &Config) -> String {
     }
 }
 
-/// Wybiera domyślne urządzenie docelowe: wskazane -> ostatnio używane z historii -> pierwsze z listy.
-pub fn pick_default_peer(
-    peers: &PeerMap,
-    history: &TransferHistory,
-    selected_fullname: Option<&str>,
-) -> Option<Peer> {
+fn with_shortcut_hint(base: &str, cfg: &Config, spec: &str) -> String {
+    if cfg.shortcuts.enabled {
+        let hint = display_shortcut(spec);
+        if !hint.is_empty() {
+            return format!("{base}  ({hint})");
+        }
+    }
+    base.to_string()
+}
+
+/// Wybiera domyślne urządzenie docelowe: ostatnio używane z historii -> pierwsze z listy.
+pub fn pick_default_peer(peers: &PeerMap, history: &TransferHistory) -> Option<Peer> {
     let list = sorted_peers(peers);
     if list.is_empty() {
         return None;
-    }
-    if let Some(sel) = selected_fullname
-        && let Some(p) = list.iter().find(|p| p.fullname == sel)
-    {
-        return Some(p.clone());
     }
     if let Some(last_name) = history.last_peer_name()
         && let Some(p) = list.iter().find(|p| p.name == last_name)
@@ -44,6 +76,41 @@ pub fn pick_default_peer(
         return Some(p.clone());
     }
     list.into_iter().next()
+}
+
+pub fn dispatch_shortcut_action(
+    action: ShortcutAction,
+    rt_handle: &tokio::runtime::Handle,
+    peers: &PeerMap,
+    transfer_ctx: &TransferContext,
+) {
+    let Some(peer) = pick_default_peer(peers, &transfer_ctx.history) else {
+        if transfer_ctx.config_snapshot().device.notifications {
+            std::thread::spawn(|| {
+                send_notification("LanDrop", "Brak wykrytych urządzeń w sieci lokalnej");
+            });
+        }
+        return;
+    };
+
+    let ctx = transfer_ctx.clone();
+    match action {
+        ShortcutAction::SendFiles => {
+            rt_handle.spawn(async move {
+                client::pick_and_send_files(peer, ctx).await;
+            });
+        }
+        ShortcutAction::SendFolder => {
+            rt_handle.spawn(async move {
+                client::pick_and_send_folder(peer, ctx).await;
+            });
+        }
+        ShortcutAction::SendClipboard => {
+            rt_handle.spawn(async move {
+                client::send_clipboard(peer, ctx).await;
+            });
+        }
+    }
 }
 
 pub fn open_download_folder(cfg: &Config) {
@@ -54,15 +121,29 @@ pub fn open_download_folder(cfg: &Config) {
             return;
         }
     };
+    open_path_with_os(&dir);
+}
 
+pub fn open_config_file() {
+    let path = Config::config_path();
+    if !path.exists()
+        && let Err(e) = Config::load_or_create()
+    {
+        error!("Nie udało się utworzyć pliku config.toml: {e}");
+        return;
+    }
+    open_path_with_os(&path);
+}
+
+fn open_path_with_os(path: &Path) {
     #[cfg(target_os = "macos")]
     let cmd = "open";
     #[cfg(not(target_os = "macos"))]
     let cmd = "xdg-open";
 
-    info!("Otwieranie katalogu pobranych: {}", dir.display());
-    if let Err(e) = Command::new(cmd).arg(&dir).spawn() {
-        error!("Nie udało się uruchomić '{cmd}' dla {}: {e}", dir.display());
+    info!("Otwieranie: {}", path.display());
+    if let Err(e) = Command::new(cmd).arg(path).spawn() {
+        error!("Nie udało się uruchomić '{cmd}' dla {}: {e}", path.display());
     }
 }
 
@@ -73,7 +154,8 @@ pub async fn change_download_dir(config: Arc<RwLock<Config>>, ui_tx: broadcast::
         .map(|g| g.resolved_download_dir())
         .unwrap_or_default();
 
-    let mut dialog = rfd::AsyncFileDialog::new().set_title("Wybierz domyślny folder zapisu LanDrop");
+    let mut dialog =
+        rfd::AsyncFileDialog::new().set_title("Wybierz domyślny folder zapisu LanDrop");
     if current_dir.exists() {
         dialog = dialog.set_directory(&current_dir);
     }
@@ -125,6 +207,30 @@ pub fn toggle_ask_save_location(config: &Arc<RwLock<Config>>, ui_tx: &broadcast:
             );
         }
         (_, Err(e)) => error!("Nie udało się zapisać ask_save_location w config.toml: {e}"),
+    }
+
+    let _ = ui_tx.send(());
+}
+
+/// Przełącza opcję „Auto-kopiuj odebrany schowek” i zapisuje w `config.toml`.
+pub fn toggle_auto_clipboard(config: &Arc<RwLock<Config>>, ui_tx: &broadcast::Sender<()>) {
+    let result = {
+        let mut guard = match config.write() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        guard.device.auto_clipboard = !guard.device.auto_clipboard;
+        (guard.device.auto_clipboard, guard.save())
+    };
+
+    match result {
+        (enabled, Ok(())) => {
+            info!(
+                "Automatyczne kopiowanie odebranego schowka: {}",
+                if enabled { "włączone" } else { "wyłączone" }
+            );
+        }
+        (_, Err(e)) => error!("Nie udało się zapisać auto_clipboard w config.toml: {e}"),
     }
 
     let _ = ui_tx.send(());
@@ -320,18 +426,29 @@ pub fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
 }
 
 // =============================================================================
-// macOS (Menu Bar: tray-icon + muda – zasilany z głównej pętli winit w gui.rs)
+// macOS (Natywne rozwijane menu paska menu: tao + tray-icon + muda + global-hotkey)
 // =============================================================================
 #[cfg(target_os = "macos")]
-pub mod macos {
+mod macos {
     use super::*;
-    use muda::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+    use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
     use std::collections::HashMap;
-    use tray_icon::Icon;
+    use tao::event::Event;
+    use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+    use tray_icon::{Icon, TrayIconBuilder};
 
-    pub enum MacMenuAction {
-        ToggleDropZone,
-        OpenDropZoneFor(String),
+    #[derive(Debug)]
+    enum TrayEvent {
+        Menu(MenuEvent),
+        Refresh,
+        ApplyShortcuts,
+        HotKeyId(u32),
+        Shortcut(ShortcutAction),
+        Quit,
+    }
+
+    enum MacMenuAction {
         SendFilesTo(Peer),
         SendFolderTo(Peer),
         SendClipboardTo(Peer),
@@ -339,41 +456,26 @@ pub mod macos {
         ClearHistory,
         ChangeDownloadDir,
         ToggleAskSaveLocation,
+        ToggleAutoClipboard,
         OpenFolder,
+        EditConfig,
         ReloadConfig,
         Quit,
     }
 
-    pub fn build_tray_icon(cfg: &Config) -> Result<Icon, String> {
+    fn build_tray_icon(cfg: &Config) -> Result<Icon, String> {
         let (rgba, width, height) = load_icon_rgba(cfg);
         Icon::from_rgba(rgba, width, height)
             .map_err(|e| format!("Błąd tworzenia ikony macOS: {e}"))
     }
 
-    pub fn build_menu(
+    fn build_menu(
         cfg: &Config,
         peer_list: &[Peer],
         history_entries: &[HistoryEntry],
     ) -> Result<(Menu, HashMap<MenuId, MacMenuAction>), String> {
         let menu = Menu::new();
         let mut actions = HashMap::new();
-
-        let drop_label = if cfg.shortcuts.enabled && !cfg.shortcuts.open_drop_zone.trim().is_empty()
-        {
-            format!(
-                "Otwórz Drop Zone (Przeciągnij i upuść)  [{}]",
-                cfg.shortcuts.open_drop_zone.trim()
-            )
-        } else {
-            "Otwórz Drop Zone (Przeciągnij i upuść)".to_string()
-        };
-        let drop_item = MenuItem::new(drop_label, true, None);
-        actions.insert(drop_item.id().clone(), MacMenuAction::ToggleDropZone);
-        menu.append(&drop_item)
-            .map_err(|e| format!("Błąd dodawania Drop Zone do menu: {e}"))?;
-
-        menu.append(&PredefinedMenuItem::separator())
-            .map_err(|e| format!("Błąd dodawania separatora: {e}"))?;
 
         if peer_list.is_empty() {
             let empty_item = MenuItem::new("Brak urządzeń w sieci", false, None);
@@ -384,29 +486,38 @@ pub mod macos {
                 let label = format_peer_label(peer, cfg);
                 let sub = Submenu::new(label, true);
 
-                let open_dz = MenuItem::new("Otwórz Drop Zone dla tego urządzenia", true, None);
-                actions.insert(
-                    open_dz.id().clone(),
-                    MacMenuAction::OpenDropZoneFor(peer.fullname.clone()),
+                let send_files = MenuItem::new(
+                    with_shortcut_hint("Wyślij pliki...", cfg, &cfg.shortcuts.send_files),
+                    true,
+                    None,
                 );
-                let send_files = MenuItem::new("Wyślij pliki...", true, None);
                 actions.insert(send_files.id().clone(), MacMenuAction::SendFilesTo(peer.clone()));
 
-                let send_folder = MenuItem::new("Wyślij folder...", true, None);
+                let send_folder = MenuItem::new(
+                    with_shortcut_hint("Wyślij folder...", cfg, &cfg.shortcuts.send_folder),
+                    true,
+                    None,
+                );
                 actions.insert(
                     send_folder.id().clone(),
                     MacMenuAction::SendFolderTo(peer.clone()),
                 );
 
-                let send_clip = MenuItem::new("Wyślij schowek (tekst / obraz)", true, None);
+                let send_clip = MenuItem::new(
+                    with_shortcut_hint(
+                        "Wyślij schowek (tekst / obraz)",
+                        cfg,
+                        &cfg.shortcuts.send_clipboard,
+                    ),
+                    true,
+                    None,
+                );
                 actions.insert(
                     send_clip.id().clone(),
                     MacMenuAction::SendClipboardTo(peer.clone()),
                 );
 
-                sub.append(&open_dz)
-                    .and_then(|_| sub.append(&PredefinedMenuItem::separator()))
-                    .and_then(|_| sub.append(&send_files))
+                sub.append(&send_files)
                     .and_then(|_| sub.append(&send_folder))
                     .and_then(|_| sub.append(&send_clip))
                     .map_err(|e| format!("Błąd budowania podmenu peera: {e}"))?;
@@ -461,7 +572,17 @@ pub mod macos {
         );
         actions.insert(ask_item.id().clone(), MacMenuAction::ToggleAskSaveLocation);
         menu.append(&ask_item)
-            .map_err(|e| format!("Błąd dodawania checka zapisu: {e}"))?;
+            .map_err(|e| format!("Błąd dodawania opcji zapisu: {e}"))?;
+
+        let clip_item = CheckMenuItem::new(
+            "Auto-kopiuj odebrany schowek",
+            true,
+            cfg.device.auto_clipboard,
+            None,
+        );
+        actions.insert(clip_item.id().clone(), MacMenuAction::ToggleAutoClipboard);
+        menu.append(&clip_item)
+            .map_err(|e| format!("Błąd dodawania opcji schowka: {e}"))?;
 
         let change_dir_item = MenuItem::new(
             format!("Zmień folder zapisu ({})...", cfg.device.download_dir),
@@ -479,6 +600,14 @@ pub mod macos {
                 .map_err(|e| format!("Błąd dodawania pozycji folderu: {e}"))?;
         }
 
+        menu.append(&PredefinedMenuItem::separator())
+            .map_err(|e| format!("Błąd dodawania separatora: {e}"))?;
+
+        let edit_cfg_item = MenuItem::new("Edytuj config (skróty, ustawienia)", true, None);
+        actions.insert(edit_cfg_item.id().clone(), MacMenuAction::EditConfig);
+        menu.append(&edit_cfg_item)
+            .map_err(|e| format!("Błąd dodawania edycji configu: {e}"))?;
+
         let reload_item = MenuItem::new("Przeładuj config", true, None);
         actions.insert(reload_item.id().clone(), MacMenuAction::ReloadConfig);
         menu.append(&reload_item)
@@ -491,19 +620,218 @@ pub mod macos {
 
         Ok((menu, actions))
     }
+
+    pub fn run(
+        rt_handle: tokio::runtime::Handle,
+        transfer_ctx: TransferContext,
+        peers: PeerMap,
+        discovery: Arc<DiscoveryHandle>,
+        port_tx: watch::Sender<u16>,
+        shutdown_tx: watch::Sender<bool>,
+    ) -> Result<(), String> {
+        let mut event_loop = EventLoopBuilder::<TrayEvent>::with_user_event().build();
+        // Ukryj ikonę w Docku – czysta, minimalistyczna aplikacja paska menu macOS
+        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+
+        let proxy = event_loop.create_proxy();
+
+        let proxy_menu = proxy.clone();
+        MenuEvent::set_event_handler(Some(Arc::new(move |event| {
+            let _ = proxy_menu.send_event(TrayEvent::Menu(event));
+        })));
+
+        let proxy_hk = proxy.clone();
+        GlobalShortcutController::install_event_forwarder(move |id| {
+            let _ = proxy_hk.send_event(TrayEvent::HotKeyId(id));
+        });
+
+        let proxy_ipc = proxy.clone();
+        crate::shortcuts::spawn_ipc_listener(&rt_handle, shutdown_tx.subscribe(), move |action| {
+            let _ = proxy_ipc.send_event(TrayEvent::Shortcut(action));
+        });
+
+        let mut ui_rx = transfer_ctx.ui_tx.subscribe();
+        let mut shutdown_rx = shutdown_tx.subscribe();
+        let proxy_bg = proxy.clone();
+        rt_handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    res = ui_rx.recv() => {
+                        match res {
+                            Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                if proxy_bg.send_event(TrayEvent::Refresh).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    _ = shutdown_rx.wait_for(|v| *v) => {
+                        let _ = proxy_bg.send_event(TrayEvent::Quit);
+                        break;
+                    }
+                }
+            }
+        });
+
+        let initial_cfg = transfer_ctx.config_snapshot();
+        let initial_peers = sorted_peers(&peers);
+        let initial_hist = transfer_ctx.history.list();
+        let (initial_menu, mut actions) = build_menu(&initial_cfg, &initial_peers, &initial_hist)?;
+        let initial_icon = build_tray_icon(&initial_cfg)?;
+
+        let mut shortcuts = GlobalShortcutController::new();
+        shortcuts.apply(&initial_cfg.shortcuts);
+
+        let mut tray_icon = Some(
+            TrayIconBuilder::new()
+                .with_tooltip(format!("LanDrop – {}", initial_cfg.device.name))
+                .with_icon(initial_icon)
+                .with_menu(Box::new(initial_menu))
+                .build()
+                .map_err(|e| format!("Nie udało się utworzyć ikony paska menu macOS: {e}"))?,
+        );
+
+        info!("Ikona LanDrop aktywna na pasku menu macOS");
+
+        event_loop.run(move |event, _, control_flow| {
+            *control_flow = ControlFlow::Wait;
+
+            match event {
+                Event::UserEvent(TrayEvent::Refresh) => {
+                    let cfg = transfer_ctx.config_snapshot();
+                    let peer_list = sorted_peers(&peers);
+                    let hist = transfer_ctx.history.list();
+
+                    match build_menu(&cfg, &peer_list, &hist) {
+                        Ok((new_menu, new_actions)) => {
+                            actions = new_actions;
+                            if let Some(ref tray) = tray_icon {
+                                tray.set_menu(Some(Box::new(new_menu)));
+                                let _ = tray.set_tooltip(Some(format!(
+                                    "LanDrop – {}",
+                                    cfg.device.name
+                                )));
+                                if let Ok(icon) = build_tray_icon(&cfg) {
+                                    let _ = tray.set_icon(Some(icon));
+                                }
+                            }
+                        }
+                        Err(e) => error!("Błąd odświeżania menu macOS: {e}"),
+                    }
+                }
+                Event::UserEvent(TrayEvent::ApplyShortcuts) => {
+                    let sc = transfer_ctx.config_snapshot().shortcuts;
+                    shortcuts.apply(&sc);
+                }
+                Event::UserEvent(TrayEvent::HotKeyId(id)) => {
+                    if let Some(action) = shortcuts.resolve_id(id) {
+                        info!("Wyzwolono globalny skrót klawiszowy: {:?}", action);
+                        dispatch_shortcut_action(action, &rt_handle, &peers, &transfer_ctx);
+                    }
+                }
+                Event::UserEvent(TrayEvent::Shortcut(action)) => {
+                    dispatch_shortcut_action(action, &rt_handle, &peers, &transfer_ctx);
+                }
+                Event::UserEvent(TrayEvent::Menu(menu_event)) => {
+                    if let Some(action) = actions.get(menu_event.id()) {
+                        match action {
+                            MacMenuAction::SendFilesTo(peer) => {
+                                let p = peer.clone();
+                                let ctx = transfer_ctx.clone();
+                                rt_handle.spawn(async move {
+                                    client::pick_and_send_files(p, ctx).await;
+                                });
+                            }
+                            MacMenuAction::SendFolderTo(peer) => {
+                                let p = peer.clone();
+                                let ctx = transfer_ctx.clone();
+                                rt_handle.spawn(async move {
+                                    client::pick_and_send_folder(p, ctx).await;
+                                });
+                            }
+                            MacMenuAction::SendClipboardTo(peer) => {
+                                let p = peer.clone();
+                                let ctx = transfer_ctx.clone();
+                                rt_handle.spawn(async move {
+                                    client::send_clipboard(p, ctx).await;
+                                });
+                            }
+                            MacMenuAction::ActivateHistory(entry) => {
+                                let e = entry.clone();
+                                std::thread::spawn(move || {
+                                    if let Err(err) = activate_history_entry(&e) {
+                                        warn!("Nie udało się otworzyć wpisu historii: {err}");
+                                    }
+                                });
+                            }
+                            MacMenuAction::ClearHistory => {
+                                transfer_ctx.history.clear();
+                                let _ = transfer_ctx.ui_tx.send(());
+                            }
+                            MacMenuAction::ChangeDownloadDir => {
+                                let cfg = transfer_ctx.config.clone();
+                                let ui = transfer_ctx.ui_tx.clone();
+                                rt_handle.spawn(async move {
+                                    change_download_dir(cfg, ui).await;
+                                });
+                            }
+                            MacMenuAction::ToggleAskSaveLocation => {
+                                toggle_ask_save_location(
+                                    &transfer_ctx.config,
+                                    &transfer_ctx.ui_tx,
+                                );
+                            }
+                            MacMenuAction::ToggleAutoClipboard => {
+                                toggle_auto_clipboard(
+                                    &transfer_ctx.config,
+                                    &transfer_ctx.ui_tx,
+                                );
+                            }
+                            MacMenuAction::OpenFolder => {
+                                open_download_folder(&transfer_ctx.config_snapshot());
+                            }
+                            MacMenuAction::EditConfig => {
+                                open_config_file();
+                            }
+                            MacMenuAction::ReloadConfig => {
+                                let p = proxy.clone();
+                                reload_config(
+                                    &transfer_ctx.config,
+                                    &discovery,
+                                    &port_tx,
+                                    &transfer_ctx.ui_tx,
+                                    move || {
+                                        let _ = p.send_event(TrayEvent::ApplyShortcuts);
+                                    },
+                                );
+                            }
+                            MacMenuAction::Quit => {
+                                let _ = shutdown_tx.send(true);
+                                let _ = proxy.send_event(TrayEvent::Quit);
+                            }
+                        }
+                    }
+                }
+                Event::UserEvent(TrayEvent::Quit) => {
+                    info!("Zamykanie aplikacji LanDrop (macOS)...");
+                    tray_icon.take();
+                    *control_flow = ControlFlow::Exit;
+                }
+                _ => {}
+            }
+        });
+    }
 }
 
 // =============================================================================
-// Linux (KDE Plasma / StatusNotifierItem przez ksni – bez GTK)
+// Linux (KDE Plasma / StatusNotifierItem przez ksni – bez GTK i bez okien)
 // =============================================================================
 #[cfg(target_os = "linux")]
-pub mod linux {
+mod linux {
     use super::*;
-    use crate::client::{self, TransferContext};
-    use crate::gui::AppEvent;
-    use crate::history::activate_history_entry;
     use ksni::TrayMethods;
-    use winit::event_loop::EventLoopProxy;
+    use std::sync::Mutex;
 
     struct LandropKsniTray {
         rt_handle: tokio::runtime::Handle,
@@ -511,7 +839,7 @@ pub mod linux {
         discovery: Arc<DiscoveryHandle>,
         port_tx: watch::Sender<u16>,
         shutdown_tx: watch::Sender<bool>,
-        proxy: EventLoopProxy<AppEvent>,
+        shortcuts: Arc<Mutex<GlobalShortcutController>>,
         snapshot_config: Config,
         snapshot_peers: Vec<Peer>,
         snapshot_history: Vec<HistoryEntry>,
@@ -538,8 +866,8 @@ pub mod linux {
     }
 
     impl ksni::Tray for LandropKsniTray {
-        // Lewy klik otwiera od razu Drop Zone, prawy klik otwiera pełne menu kontekstowe!
-        const MENU_ON_ACTIVATE: bool = false;
+        // Lewy klik rozwija od razu natywne menu zasobnika (identycznie jak na macOS)
+        const MENU_ON_ACTIVATE: bool = true;
 
         fn id(&self) -> String {
             "landrop".to_string()
@@ -553,20 +881,16 @@ pub mod linux {
             format!("LanDrop – {}", self.snapshot_config.device.name)
         }
 
-        fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
-            let _ = self.proxy.send_event(AppEvent::ToggleDropZone);
-        }
-
         fn tool_tip(&self) -> ksni::ToolTip {
             let count = self.snapshot_peers.len();
             let desc = if count == 0 {
                 format!(
-                    "{} • brak urządzeń w sieci (kliknij, aby otworzyć Drop Zone)",
+                    "{} • brak urządzeń w sieci",
                     self.snapshot_config.device.name
                 )
             } else {
                 format!(
-                    "{} • wykryte urządzenia: {count} (kliknij, aby otworzyć Drop Zone)",
+                    "{} • wykryte urządzenia: {count}",
                     self.snapshot_config.device.name
                 )
             };
@@ -586,20 +910,6 @@ pub mod linux {
 
             let mut items: Vec<MenuItem<Self>> = Vec::new();
 
-            items.push(
-                StandardItem {
-                    label: "Otwórz Drop Zone (Przeciągnij i upuść)".to_string(),
-                    icon_name: "document-share".to_string(),
-                    activate: Box::new(|this: &mut Self, _| {
-                        let _ = this.proxy.send_event(AppEvent::ToggleDropZone);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-
-            items.push(MenuItem::Separator);
-
             if self.snapshot_peers.is_empty() {
                 items.push(
                     StandardItem {
@@ -612,7 +922,6 @@ pub mod linux {
             } else {
                 for peer in &self.snapshot_peers {
                     let label = escape_dbusmenu(&format_peer_label(peer, &self.snapshot_config));
-                    let p_open = peer.fullname.clone();
                     let p_files = peer.clone();
                     let p_folder = peer.clone();
                     let p_clip = peer.clone();
@@ -623,19 +932,11 @@ pub mod linux {
                             icon_name: "computer".to_string(),
                             submenu: vec![
                                 StandardItem {
-                                    label: "Otwórz Drop Zone dla tego urządzenia".to_string(),
-                                    icon_name: "document-share".to_string(),
-                                    activate: Box::new(move |this: &mut Self, _| {
-                                        let _ = this
-                                            .proxy
-                                            .send_event(AppEvent::OpenDropZone(Some(p_open.clone())));
-                                    }),
-                                    ..Default::default()
-                                }
-                                .into(),
-                                MenuItem::Separator,
-                                StandardItem {
-                                    label: "Wyślij pliki...".to_string(),
+                                    label: escape_dbusmenu(&with_shortcut_hint(
+                                        "Wyślij pliki...",
+                                        &self.snapshot_config,
+                                        &self.snapshot_config.shortcuts.send_files,
+                                    )),
                                     icon_name: "document-send".to_string(),
                                     activate: Box::new(move |this: &mut Self, _| {
                                         let p = p_files.clone();
@@ -648,7 +949,11 @@ pub mod linux {
                                 }
                                 .into(),
                                 StandardItem {
-                                    label: "Wyślij folder...".to_string(),
+                                    label: escape_dbusmenu(&with_shortcut_hint(
+                                        "Wyślij folder...",
+                                        &self.snapshot_config,
+                                        &self.snapshot_config.shortcuts.send_folder,
+                                    )),
                                     icon_name: "folder-open".to_string(),
                                     activate: Box::new(move |this: &mut Self, _| {
                                         let p = p_folder.clone();
@@ -661,7 +966,11 @@ pub mod linux {
                                 }
                                 .into(),
                                 StandardItem {
-                                    label: "Wyślij schowek (tekst / obraz)".to_string(),
+                                    label: escape_dbusmenu(&with_shortcut_hint(
+                                        "Wyślij schowek (tekst / obraz)",
+                                        &self.snapshot_config,
+                                        &self.snapshot_config.shortcuts.send_clipboard,
+                                    )),
                                     icon_name: "edit-paste".to_string(),
                                     activate: Box::new(move |this: &mut Self, _| {
                                         let p = p_clip.clone();
@@ -757,6 +1066,21 @@ pub mod linux {
             );
 
             items.push(
+                CheckmarkItem {
+                    label: "Auto-kopiuj odebrany schowek".to_string(),
+                    checked: self.snapshot_config.device.auto_clipboard,
+                    activate: Box::new(|this: &mut Self, _| {
+                        toggle_auto_clipboard(
+                            &this.transfer_ctx.config,
+                            &this.transfer_ctx.ui_tx,
+                        );
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+
+            items.push(
                 StandardItem {
                     label: escape_dbusmenu(&format!(
                         "Zmień folder zapisu ({})...",
@@ -789,19 +1113,36 @@ pub mod linux {
                 );
             }
 
+            items.push(MenuItem::Separator);
+
+            items.push(
+                StandardItem {
+                    label: "Edytuj config (skróty, ustawienia)".to_string(),
+                    icon_name: "document-edit".to_string(),
+                    activate: Box::new(|_this: &mut Self, _| {
+                        open_config_file();
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+
             items.push(
                 StandardItem {
                     label: "Przeładuj config".to_string(),
                     icon_name: "view-refresh".to_string(),
                     activate: Box::new(|this: &mut Self, _| {
-                        let proxy = this.proxy.clone();
+                        let sc_lock = this.shortcuts.clone();
+                        let cfg_ref = this.transfer_ctx.config.clone();
                         reload_config(
                             &this.transfer_ctx.config,
                             &this.discovery,
                             &this.port_tx,
                             &this.transfer_ctx.ui_tx,
                             move || {
-                                let _ = proxy.send_event(AppEvent::ApplyShortcuts);
+                                if let (Ok(mut sc), Ok(cfg)) = (sc_lock.lock(), cfg_ref.read()) {
+                                    sc.apply(&cfg.shortcuts);
+                                }
                             },
                         );
                     }),
@@ -816,7 +1157,6 @@ pub mod linux {
                     icon_name: "application-exit".to_string(),
                     activate: Box::new(|this: &mut Self, _| {
                         let _ = this.shutdown_tx.send(true);
-                        let _ = this.proxy.send_event(AppEvent::Quit);
                     }),
                     ..Default::default()
                 }
@@ -827,21 +1167,65 @@ pub mod linux {
         }
     }
 
-    pub fn spawn_linux_tray(
+    pub fn run(
         rt_handle: tokio::runtime::Handle,
         transfer_ctx: TransferContext,
         peers: PeerMap,
         discovery: Arc<DiscoveryHandle>,
         port_tx: watch::Sender<u16>,
         shutdown_tx: watch::Sender<bool>,
-        proxy: EventLoopProxy<AppEvent>,
-    ) {
+    ) -> Result<(), String> {
+        let initial_cfg = transfer_ctx.config_snapshot();
+
+        // Globalne skróty X11 (global-hotkey)
+        let shortcuts = Arc::new(Mutex::new(GlobalShortcutController::new()));
+        if let Ok(mut sc) = shortcuts.lock() {
+            sc.apply(&initial_cfg.shortcuts);
+        }
+
+        {
+            let sc_ref = shortcuts.clone();
+            let rt_hk = rt_handle.clone();
+            let peers_hk = peers.clone();
+            let ctx_hk = transfer_ctx.clone();
+            GlobalShortcutController::install_event_forwarder(move |id| {
+                let action = sc_ref.lock().ok().and_then(|s| s.resolve_id(id));
+                if let Some(action) = action {
+                    info!("Wyzwolono globalny skrót klawiszowy: {:?}", action);
+                    dispatch_shortcut_action(action, &rt_hk, &peers_hk, &ctx_hk);
+                }
+            });
+        }
+
+        // Globalne skróty Wayland (KDE Plasma / XDG GlobalShortcuts Portal)
+        {
+            let rt_p = rt_handle.clone();
+            let peers_p = peers.clone();
+            let ctx_p = transfer_ctx.clone();
+            crate::shortcuts::spawn_wayland_portal_shortcuts(
+                &rt_handle,
+                initial_cfg.shortcuts.clone(),
+                move |action| {
+                    dispatch_shortcut_action(action, &rt_p, &peers_p, &ctx_p);
+                },
+            );
+        }
+
+        // Lokalny Unix Socket IPC (np. dla własnych skrótów KDE: `landrop send-clipboard`)
+        {
+            let rt_i = rt_handle.clone();
+            let peers_i = peers.clone();
+            let ctx_i = transfer_ctx.clone();
+            crate::shortcuts::spawn_ipc_listener(&rt_handle, shutdown_tx.subscribe(), move |action| {
+                dispatch_shortcut_action(action, &rt_i, &peers_i, &ctx_i);
+            });
+        }
+
         let mut ui_rx = transfer_ctx.ui_tx.subscribe();
         let mut shutdown_rx = shutdown_tx.subscribe();
         let rt_clone = rt_handle.clone();
 
-        rt_handle.spawn(async move {
-            let initial_cfg = transfer_ctx.config_snapshot();
+        rt_handle.block_on(async move {
             let initial_peers = sorted_peers(&peers);
             let initial_history = transfer_ctx.history.list();
             let initial_icon = LandropKsniTray::build_ksni_icon(&initial_cfg);
@@ -852,20 +1236,18 @@ pub mod linux {
                 discovery,
                 port_tx,
                 shutdown_tx,
-                proxy,
+                shortcuts,
                 snapshot_config: initial_cfg,
                 snapshot_peers: initial_peers,
                 snapshot_history: initial_history,
                 snapshot_icon: initial_icon,
             };
 
-            let handle = match tray.assume_sni_available(true).spawn().await {
-                Ok(h) => h,
-                Err(e) => {
-                    error!("Nie udało się zarejestrować ikony ksni w zasobniku: {e}");
-                    return;
-                }
-            };
+            let handle = tray
+                .assume_sni_available(true)
+                .spawn()
+                .await
+                .map_err(|e| format!("Nie udało się zarejestrować ikony ksni w zasobniku: {e}"))?;
 
             info!("Ikona LanDrop zarejestrowana w zasobniku systemowym (StatusNotifierItem/ksni)");
 
@@ -896,7 +1278,8 @@ pub mod linux {
 
             info!("Zamykanie zasobnika systemowego Linux...");
             handle.shutdown().await;
-        });
+            Ok(())
+        })
     }
 }
 

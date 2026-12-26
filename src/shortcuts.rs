@@ -6,43 +6,123 @@ use std::path::PathBuf;
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(clippy::enum_variant_names)]
 pub enum ShortcutAction {
-    OpenDropZone,
-    SendClipboard,
     SendFiles,
+    SendFolder,
+    SendClipboard,
 }
 
 impl ShortcutAction {
     #[cfg(target_os = "linux")]
     pub fn portal_id(self) -> &'static str {
         match self {
-            Self::OpenDropZone => "open_drop_zone",
-            Self::SendClipboard => "send_clipboard",
             Self::SendFiles => "send_files",
+            Self::SendFolder => "send_folder",
+            Self::SendClipboard => "send_clipboard",
         }
     }
 
     #[cfg(target_os = "linux")]
     pub fn description(self) -> &'static str {
         match self {
-            Self::OpenDropZone => "LanDrop: Otwórz / ukryj okno Drop Zone",
-            Self::SendClipboard => "LanDrop: Wyślij schowek do urządzenia",
             Self::SendFiles => "LanDrop: Wyślij pliki do urządzenia",
+            Self::SendFolder => "LanDrop: Wyślij folder do urządzenia",
+            Self::SendClipboard => "LanDrop: Wyślij schowek do urządzenia",
         }
     }
 
     pub fn from_command(cmd: &str) -> Option<Self> {
         match cmd.trim().to_ascii_lowercase().as_str() {
-            "toggle" | "open" | "dropzone" | "open_drop_zone" => Some(Self::OpenDropZone),
-            "clipboard" | "send-clipboard" | "send_clipboard" => Some(Self::SendClipboard),
             "files" | "send-files" | "send_files" => Some(Self::SendFiles),
+            "folder" | "send-folder" | "send_folder" => Some(Self::SendFolder),
+            "clipboard" | "send-clipboard" | "send_clipboard" => Some(Self::SendClipboard),
             _ => None,
         }
     }
 }
 
+/// Formatuje napis skrótu do czytelnej postaci dla bieżącego systemu (np. `⌘⇧V` na macOS, `Ctrl+Shift+V` na Linuksie).
+pub fn display_shortcut(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut out = Vec::new();
+    for raw_part in trimmed.split('+') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let formatted = match part.to_ascii_lowercase().as_str() {
+            "cmdorctrl" | "commandorcontrol" | "primary" => {
+                #[cfg(target_os = "macos")]
+                {
+                    "⌘".to_string()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    "Ctrl".to_string()
+                }
+            }
+            "cmd" | "command" | "super" | "meta" | "win" => {
+                #[cfg(target_os = "macos")]
+                {
+                    "⌘".to_string()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    "Super".to_string()
+                }
+            }
+            "ctrl" | "control" => {
+                #[cfg(target_os = "macos")]
+                {
+                    "⌃".to_string()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    "Ctrl".to_string()
+                }
+            }
+            "alt" | "option" | "opt" => {
+                #[cfg(target_os = "macos")]
+                {
+                    "⌥".to_string()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    "Alt".to_string()
+                }
+            }
+            "shift" => {
+                #[cfg(target_os = "macos")]
+                {
+                    "⇧".to_string()
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    "Shift".to_string()
+                }
+            }
+            other => other.to_ascii_uppercase(),
+        };
+        out.push(formatted);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        out.concat()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        out.join("+")
+    }
+}
+
 /// Zarządza natywnymi globalnymi skrótami (`global-hotkey`: macOS i Linux X11).
-/// Musi być tworzony i aktualizowany w głównym wątku aplikacji.
+/// Na macOS musi być tworzony i aktualizowany w głównym wątku aplikacji.
 pub struct GlobalShortcutController {
     manager: Option<GlobalHotKeyManager>,
     registered: Vec<(HotKey, ShortcutAction)>,
@@ -50,7 +130,7 @@ pub struct GlobalShortcutController {
 }
 
 impl GlobalShortcutController {
-    pub fn new(on_trigger: impl Fn(ShortcutAction) + Send + Sync + 'static) -> Self {
+    pub fn new() -> Self {
         let manager = match GlobalHotKeyManager::new() {
             Ok(m) => Some(m),
             Err(e) => {
@@ -59,15 +139,11 @@ impl GlobalShortcutController {
             }
         };
 
-        let controller = Self {
+        Self {
             manager,
             registered: Vec::new(),
             id_map: HashMap::new(),
-        };
-
-        // Przekazujemy globalny callback tylko raz; mapowanie ID obsługuje `dispatch_event`
-        let _ = on_trigger;
-        controller
+        }
     }
 
     pub fn install_event_forwarder(forward: impl Fn(u32) + Send + Sync + 'static) {
@@ -83,15 +159,11 @@ impl GlobalShortcutController {
     }
 
     /// Rejestruje (lub wyrejestrowuje) skróty zgodnie z bieżącą konfiguracją.
-    /// Zwraca listę ostrzeżeń dla ewentualnych błędnych lub zajętych kombinacji.
-    pub fn apply(&mut self, cfg: &ShortcutsConfig) -> Vec<String> {
-        let mut warnings = Vec::new();
-
+    pub fn apply(&mut self, cfg: &ShortcutsConfig) {
         let Some(ref manager) = self.manager else {
-            return warnings;
+            return;
         };
 
-        // Wyrejestruj poprzednie skróty
         if !self.registered.is_empty() {
             let old_keys: Vec<HotKey> = self.registered.iter().map(|(hk, _)| *hk).collect();
             let _ = manager.unregister_all(&old_keys);
@@ -101,13 +173,13 @@ impl GlobalShortcutController {
 
         if !cfg.enabled {
             info!("Globalne skróty klawiszowe wyłączone.");
-            return warnings;
+            return;
         }
 
         let specs = [
-            (ShortcutAction::OpenDropZone, cfg.open_drop_zone.as_str()),
-            (ShortcutAction::SendClipboard, cfg.send_clipboard.as_str()),
             (ShortcutAction::SendFiles, cfg.send_files.as_str()),
+            (ShortcutAction::SendFolder, cfg.send_folder.as_str()),
+            (ShortcutAction::SendClipboard, cfg.send_clipboard.as_str()),
         ];
 
         for (action, spec) in specs {
@@ -123,24 +195,18 @@ impl GlobalShortcutController {
                         self.registered.push((hk, action));
                     }
                     Err(e) => {
-                        let msg = format!("Nie udało się zarejestrować skrótu '{trimmed}': {e}");
-                        warn!("{msg}");
-                        warnings.push(msg);
+                        warn!("Nie udało się zarejestrować skrótu '{trimmed}': {e}");
                     }
                 },
                 Err(e) => {
-                    let msg = format!("Nieprawidłowy skrót '{trimmed}': {e}");
-                    warn!("{msg}");
-                    warnings.push(msg);
+                    warn!("Nieprawidłowy skrót '{trimmed}': {e}");
                 }
             }
         }
-
-        warnings
     }
 }
 
-/// Parsuje napis skrótu (np. `"CmdOrCtrl+Shift+D"`, `"Alt+F2"`) na `global_hotkey::hotkey::HotKey`.
+/// Parsuje napis skrótu (np. `"CmdOrCtrl+Shift+V"`, `"Alt+F2"`) na `global_hotkey::hotkey::HotKey`.
 pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
     let mut mods = Modifiers::empty();
     let mut key_code: Option<Code> = None;
@@ -179,7 +245,7 @@ pub fn parse_hotkey(spec: &str) -> Result<HotKey, String> {
     Ok(HotKey::new(opt_mods, code))
 }
 
-/// Konwertuje zapis z `config.toml` do formatu XDG GlobalShortcuts (np. `"CTRL+SHIFT+d"`).
+/// Konwertuje zapis z `config.toml` do formatu XDG GlobalShortcuts (np. `"CTRL+SHIFT+v"`).
 #[cfg(target_os = "linux")]
 pub fn to_xdg_trigger(spec: &str) -> Option<String> {
     let mut parts = Vec::new();
@@ -279,85 +345,6 @@ fn parse_key_code(key: &str) -> Result<Code, String> {
     }
 }
 
-/// Formatuje kombinację klawiszy nagraną w egui (np. w zakładce Ustawienia).
-pub fn format_egui_shortcut(mods: egui::Modifiers, key: egui::Key) -> Option<String> {
-    let key_name = match key {
-        egui::Key::A => "A",
-        egui::Key::B => "B",
-        egui::Key::C => "C",
-        egui::Key::D => "D",
-        egui::Key::E => "E",
-        egui::Key::F => "F",
-        egui::Key::G => "G",
-        egui::Key::H => "H",
-        egui::Key::I => "I",
-        egui::Key::J => "J",
-        egui::Key::K => "K",
-        egui::Key::L => "L",
-        egui::Key::M => "M",
-        egui::Key::N => "N",
-        egui::Key::O => "O",
-        egui::Key::P => "P",
-        egui::Key::Q => "Q",
-        egui::Key::R => "R",
-        egui::Key::S => "S",
-        egui::Key::T => "T",
-        egui::Key::U => "U",
-        egui::Key::V => "V",
-        egui::Key::W => "W",
-        egui::Key::X => "X",
-        egui::Key::Y => "Y",
-        egui::Key::Z => "Z",
-        egui::Key::Num0 => "0",
-        egui::Key::Num1 => "1",
-        egui::Key::Num2 => "2",
-        egui::Key::Num3 => "3",
-        egui::Key::Num4 => "4",
-        egui::Key::Num5 => "5",
-        egui::Key::Num6 => "6",
-        egui::Key::Num7 => "7",
-        egui::Key::Num8 => "8",
-        egui::Key::Num9 => "9",
-        egui::Key::F1 => "F1",
-        egui::Key::F2 => "F2",
-        egui::Key::F3 => "F3",
-        egui::Key::F4 => "F4",
-        egui::Key::F5 => "F5",
-        egui::Key::F6 => "F6",
-        egui::Key::F7 => "F7",
-        egui::Key::F8 => "F8",
-        egui::Key::F9 => "F9",
-        egui::Key::F10 => "F10",
-        egui::Key::F11 => "F11",
-        egui::Key::F12 => "F12",
-        egui::Key::Space => "Space",
-        _ => return None,
-    };
-
-    let mut parts: Vec<&str> = Vec::new();
-    if mods.mac_cmd {
-        parts.push("Cmd");
-    }
-    if mods.ctrl {
-        parts.push("Ctrl");
-    }
-    if mods.alt {
-        parts.push("Alt");
-    }
-    if mods.shift {
-        parts.push("Shift");
-    }
-
-    // Wymagaj przynajmniej jednego modyfikatora (chyba że to klawisz funkcyjny F1–F12)
-    let is_fn_key = key_name.starts_with('F') && key_name.len() >= 2;
-    if parts.is_empty() && !is_fn_key {
-        return None;
-    }
-
-    parts.push(key_name);
-    Some(parts.join("+"))
-}
-
 // =============================================================================
 // Linux Wayland (KDE Plasma) – XDG Desktop Portal GlobalShortcuts
 // =============================================================================
@@ -393,9 +380,9 @@ pub fn spawn_wayland_portal_shortcuts(
         };
 
         let shortcuts = [
-            (ShortcutAction::OpenDropZone, &cfg.open_drop_zone),
-            (ShortcutAction::SendClipboard, &cfg.send_clipboard),
             (ShortcutAction::SendFiles, &cfg.send_files),
+            (ShortcutAction::SendFolder, &cfg.send_folder),
+            (ShortcutAction::SendClipboard, &cfg.send_clipboard),
         ];
 
         let mut new_shortcuts = Vec::new();
@@ -432,7 +419,7 @@ pub fn spawn_wayland_portal_shortcuts(
 }
 
 // =============================================================================
-// Lokalny Unix Socket IPC (np. `landrop toggle`, `landrop send-clipboard`)
+// Lokalny Unix Socket IPC (np. `landrop send-files`, `landrop send-folder`, `landrop send-clipboard`)
 // =============================================================================
 pub fn ipc_socket_path() -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
@@ -443,8 +430,7 @@ pub fn ipc_socket_path() -> PathBuf {
     Config::config_dir().join("control.sock")
 }
 
-/// Jeśli podano subkomendę CLI (np. `landrop toggle`), wysyła ją do działającej instancji LanDrop.
-/// Zwraca `Ok(true)` jeśli komenda została obsłużona i proces CLI powinien się zakończyć.
+/// Jeśli podano subkomendę CLI (np. `landrop send-clipboard`), wysyła ją do działającej instancji LanDrop.
 #[cfg(unix)]
 pub fn try_handle_cli_args() -> Result<bool, String> {
     let mut args = std::env::args().skip(1);
@@ -456,17 +442,17 @@ pub fn try_handle_cli_args() -> Result<bool, String> {
         println!("LanDrop v{}", env!("CARGO_PKG_VERSION"));
         println!("Użycie:");
         println!("  landrop                  Uruchamia LanDrop w zasobniku systemowym");
-        println!("  landrop toggle           Otwiera/ukrywa okno Drop Zone w działającej instancji");
-        println!("  landrop send-clipboard   Wysyła schowek do ostatniego/domyślnego urządzenia");
         println!("  landrop send-files       Otwiera wybór plików do wysłania");
+        println!("  landrop send-folder      Otwiera wybór folderu do wysłania");
+        println!("  landrop send-clipboard   Wysyła schowek do ostatniego/domyślnego urządzenia");
         return Ok(true);
     }
 
-    let Some(_) = ShortcutAction::from_command(&cmd) else {
+    if ShortcutAction::from_command(&cmd).is_none() {
         return Err(format!(
-            "Nieznana komenda '{cmd}'. Użyj: toggle | send-clipboard | send-files"
+            "Nieznana komenda '{cmd}'. Użyj: send-files | send-folder | send-clipboard"
         ));
-    };
+    }
 
     let sock = ipc_socket_path();
     use std::io::Write;
@@ -501,7 +487,10 @@ pub fn spawn_ipc_listener(
         let listener = match tokio::net::UnixListener::bind(&sock_path) {
             Ok(l) => l,
             Err(e) => {
-                warn!("Nie udało się uruchomić gniazda IPC {}: {e}", sock_path.display());
+                warn!(
+                    "Nie udało się uruchomić gniazda IPC {}: {e}",
+                    sock_path.display()
+                );
                 return;
             }
         };
@@ -537,6 +526,7 @@ mod tests {
 
     #[test]
     fn parses_common_shortcuts() {
+        assert!(parse_hotkey("CmdOrCtrl+Shift+F").is_ok());
         assert!(parse_hotkey("CmdOrCtrl+Shift+D").is_ok());
         assert!(parse_hotkey("Ctrl+Alt+V").is_ok());
         assert!(parse_hotkey("Super+F5").is_ok());
@@ -547,16 +537,16 @@ mod tests {
     #[test]
     fn parses_cli_commands() {
         assert_eq!(
-            ShortcutAction::from_command("toggle"),
-            Some(ShortcutAction::OpenDropZone)
+            ShortcutAction::from_command("send-files"),
+            Some(ShortcutAction::SendFiles)
+        );
+        assert_eq!(
+            ShortcutAction::from_command("send-folder"),
+            Some(ShortcutAction::SendFolder)
         );
         assert_eq!(
             ShortcutAction::from_command("send-clipboard"),
             Some(ShortcutAction::SendClipboard)
-        );
-        assert_eq!(
-            ShortcutAction::from_command("send-files"),
-            Some(ShortcutAction::SendFiles)
         );
         assert_eq!(ShortcutAction::from_command("nope"), None);
     }
