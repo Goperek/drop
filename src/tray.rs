@@ -361,68 +361,70 @@ fn load_custom_icon(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((rgba.into_raw(), w, h))
 }
 
-/// Generuje wbudowaną minimalistyczną ikonę RGBA 44×44 (kółko w kolorze akcentu + biała strzałka transferu).
-pub fn generate_fallback_icon(accent_hex: &str) -> (Vec<u8>, u32, u32) {
+/// Generuje wbudowaną minimalistyczną białą ikonę RGBA 44×44 (czysty biały symbol wysyłania na przezroczystym tle).
+pub fn generate_fallback_icon(_accent_hex: &str) -> (Vec<u8>, u32, u32) {
     let size: u32 = 44;
-    let (ar, ag, ab) = parse_hex_rgb(accent_hex);
     let mut data = vec![0u8; (size * size * 4) as usize];
 
     let center = (size as f32 - 1.0) * 0.5;
-    let radius = size as f32 * 0.44;
+    let scale = size as f32 * 0.42; // promień roboczy ~18.5 px (zostawia estetyczny margines w pasku menu)
+    let stroke = 0.115_f32;
+    let feather = 1.2 / scale;
+
+    // Segmenty czystego symbolu przesyłania (strzałka w górę + dolna tacka U), styl SF Symbols / Breeze
+    let segments: [((f32, f32), (f32, f32)); 6] = [
+        // Trzon strzałki
+        ((0.0, -0.58), (0.0, 0.24)),
+        // Grot strzałki (lewe i prawe ramię)
+        ((0.0, -0.62), (-0.38, -0.24)),
+        ((0.0, -0.62), (0.38, -0.24)),
+        // Dolna tacka (lewa ścianka, dół, prawa ścianka)
+        ((-0.58, 0.22), (-0.58, 0.58)),
+        ((-0.58, 0.58), (0.58, 0.58)),
+        ((0.58, 0.22), (0.58, 0.58)),
+    ];
 
     for y in 0..size {
         for x in 0..size {
-            let fx = x as f32;
-            let fy = y as f32;
-            let dx = fx - center;
-            let dy = fy - center;
-            let dist = (dx * dx + dy * dy).sqrt();
+            let p = ((x as f32 - center) / scale, (y as f32 - center) / scale);
+            let mut min_dist = f32::MAX;
+            for (a, b_pt) in segments {
+                let d = dist_point_to_segment(p, a, b_pt) - stroke;
+                if d < min_dist {
+                    min_dist = d;
+                }
+            }
 
-            let circle_alpha = (radius + 0.7 - dist).clamp(0.0, 1.0);
-            if circle_alpha <= 0.0 {
+            let alpha = ((feather * 0.5 - min_dist) / feather).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
                 continue;
             }
 
-            let nx = dx / radius;
-            let ny = dy / radius;
-
-            let in_shaft = nx.abs() <= 0.14 && (-0.42..=0.22).contains(&ny);
-            let in_head = (-0.58..=-0.05).contains(&ny)
-                && nx.abs() <= ((ny + 0.58) * 1.05).max(0.0)
-                && (ny + 0.58) >= nx.abs() * 0.85;
-            let in_base = nx.abs() <= 0.44 && (0.36..=0.50).contains(&ny);
-
-            let is_symbol = in_shaft || in_head || in_base;
             let idx = ((y * size + x) * 4) as usize;
-            if is_symbol {
-                data[idx] = 255;
-                data[idx + 1] = 255;
-                data[idx + 2] = 255;
-                data[idx + 3] = (circle_alpha * 255.0).round() as u8;
-            } else {
-                data[idx] = ar;
-                data[idx + 1] = ag;
-                data[idx + 2] = ab;
-                data[idx + 3] = (circle_alpha * 255.0).round() as u8;
-            }
+            data[idx] = 255;
+            data[idx + 1] = 255;
+            data[idx + 2] = 255;
+            data[idx + 3] = (alpha * 255.0).round() as u8;
         }
     }
 
     (data, size, size)
 }
 
-pub fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
-    let clean = hex.trim().trim_start_matches('#');
-    if clean.len() == 6
-        && let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&clean[0..2], 16),
-            u8::from_str_radix(&clean[2..4], 16),
-            u8::from_str_radix(&clean[4..6], 16),
-        )
-    {
-        return (r, g, b);
-    }
-    (59, 130, 246)
+fn dist_point_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let abx = b.0 - a.0;
+    let aby = b.1 - a.1;
+    let apx = p.0 - a.0;
+    let apy = p.1 - a.1;
+    let len_sq = abx * abx + aby * aby;
+    let t = if len_sq > 0.0 {
+        ((apx * abx + apy * aby) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = apx - abx * t;
+    let dy = apy - aby * t;
+    (dx * dx + dy * dy).sqrt()
 }
 
 // =============================================================================
@@ -683,11 +685,19 @@ mod macos {
         let mut shortcuts = GlobalShortcutController::new();
         shortcuts.apply(&initial_cfg.shortcuts);
 
+        let use_template = initial_cfg.resolved_icon_path().is_none();
+
+        let builder = TrayIconBuilder::new()
+            .with_tooltip(format!("LanDrop – {}", initial_cfg.device.name))
+            .with_menu(Box::new(initial_menu));
+        let builder = if use_template {
+            builder.with_icon_templated(initial_icon)
+        } else {
+            builder.with_icon(initial_icon)
+        };
+
         let mut tray_icon = Some(
-            TrayIconBuilder::new()
-                .with_tooltip(format!("LanDrop – {}", initial_cfg.device.name))
-                .with_icon(initial_icon)
-                .with_menu(Box::new(initial_menu))
+            builder
                 .build()
                 .map_err(|e| format!("Nie udało się utworzyć ikony paska menu macOS: {e}"))?,
         );
@@ -713,7 +723,11 @@ mod macos {
                                     cfg.device.name
                                 )));
                                 if let Ok(icon) = build_tray_icon(&cfg) {
-                                    let _ = tray.set_icon(Some(icon));
+                                    if cfg.resolved_icon_path().is_none() {
+                                        let _ = tray.set_icon_templated(Some(icon));
+                                    } else {
+                                        let _ = tray.set_icon(Some(icon));
+                                    }
                                 }
                             }
                         }
@@ -1290,12 +1304,17 @@ mod tests {
 
     #[test]
     fn fallback_icon_dimensions_and_color() {
-        let (rgba, w, h) = generate_fallback_icon("#3b82f6");
+        let (rgba, w, h) = generate_fallback_icon("#ffffff");
         assert_eq!(w, 44);
         assert_eq!(h, 44);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
-        assert_eq!(parse_hex_rgb("#3b82f6"), (59, 130, 246));
-        assert_eq!(parse_hex_rgb("invalid"), (59, 130, 246));
+        // Sprawdź, że środek strzałki jest biały i nieprzezroczysty, a róg jest przezroczysty
+        let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+        assert_eq!(rgba[center_idx], 255);
+        assert_eq!(rgba[center_idx + 1], 255);
+        assert_eq!(rgba[center_idx + 2], 255);
+        assert!(rgba[center_idx + 3] > 200);
+        assert_eq!(rgba[3], 0);
     }
 
     #[test]

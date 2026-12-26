@@ -67,7 +67,7 @@ impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
             icon_path: String::new(),
-            accent: "#3b82f6".to_string(),
+            accent: "#ffffff".to_string(),
         }
     }
 }

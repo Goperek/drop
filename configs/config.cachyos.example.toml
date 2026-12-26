@@ -12,7 +12,7 @@ notifications = true
 
 [theme]
 icon_path = ""                     # ścieżka do własnej ikony SVG/PNG (puste = wbudowana)
-accent = "#3b82f6"                 # kolor akcentu wbudowanej ikony zasobnika
+accent = "#ffffff"                 # kolor wbudowanej ikony zasobnika (biała = natywny styl paska menu)
 
 [menu]
 show_ip = false
