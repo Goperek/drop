@@ -1,6 +1,6 @@
 [package]
 name = "landrop"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Minimalist, lightweight peer-to-peer LAN file, folder, and clipboard transfer app"
 license = "MIT"
