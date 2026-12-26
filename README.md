@@ -9,7 +9,17 @@ Minimalistyczna, lekka aplikacja w języku Rust do bezpośredniego przesyłania 
 
 ---
 
-## Kompilacja i instalacja
+## Szybka instalacja (gotowa binarka z GitHub Releases)
+
+Jedna komenda dla **CachyOS Linux (x86_64)** oraz **macOS Apple Silicon (ARM64)** – pobiera najnowszą binarkę, tworzy `~/.config/landrop/config.toml` i konfiguruje autostart w tle (`systemd --user` / `launchd`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Goperek/drop/main/install.sh | bash
+```
+
+---
+
+## Kompilacja i instalacja ze źródeł
 
 Wymagany aktualny toolchain Rust (`rustup` / `cargo`).
 
