@@ -870,27 +870,27 @@ pub mod linux {
             info!("Ikona LanDrop zarejestrowana w zasobniku systemowym (StatusNotifierItem/ksni)");
 
             loop {
-                tokio::select! {
-                    res = ui_rx.recv() => {
-                        match res {
-                            Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                                let new_cfg = transfer_ctx.config_snapshot();
-                                let new_peers = sorted_peers(&peers);
-                                let new_history = transfer_ctx.history.list();
-                                let new_icon = LandropKsniTray::build_ksni_icon(&new_cfg);
-                                let _ = handle.update(move |t: &mut LandropKsniTray| {
-                                    t.snapshot_config = new_cfg;
-                                    t.snapshot_peers = new_peers;
-                                    t.snapshot_history = new_history;
-                                    t.snapshot_icon = new_icon;
-                                }).await;
-                            }
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                    _ = shutdown_rx.wait_for(|v| *v) => {
-                        break;
-                    }
+                let should_update = tokio::select! {
+                    res = ui_rx.recv() => match res {
+                        Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => true,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    _ = shutdown_rx.wait_for(|v| *v) => break,
+                };
+
+                if should_update {
+                    let new_cfg = transfer_ctx.config_snapshot();
+                    let new_peers = sorted_peers(&peers);
+                    let new_history = transfer_ctx.history.list();
+                    let new_icon = LandropKsniTray::build_ksni_icon(&new_cfg);
+                    let _ = handle
+                        .update(move |t: &mut LandropKsniTray| {
+                            t.snapshot_config = new_cfg;
+                            t.snapshot_peers = new_peers;
+                            t.snapshot_history = new_history;
+                            t.snapshot_icon = new_icon;
+                        })
+                        .await;
                 }
             }
 

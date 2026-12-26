@@ -372,8 +372,8 @@ pub fn spawn_wayland_portal_shortcuts(
     }
 
     rt_handle.spawn(async move {
+        use ashpd::desktop::CreateSessionOptions;
         use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
-        use ashpd::desktop::session::CreateSessionOptions;
         use futures_util::StreamExt;
 
         let portal = match GlobalShortcuts::new().await {
