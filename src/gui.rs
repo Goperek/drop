@@ -730,6 +730,8 @@ impl LandropApp {
             ctx.set_style_of(theme, style);
 
             // Obsługa nagrywania skrótu klawiszowego lub skrótów lokalnych okna
+            // UWAGA: egui_wants_keyboard_input() musi być wywołane PRZED ctx.input(), bo ctx.input() trzyma write-lock!
+            let wants_kb = ctx.egui_wants_keyboard_input();
             ctx.input(|input| {
                 if let Some(target) = recording_target {
                     for ev in &input.events {
@@ -760,7 +762,7 @@ impl LandropApp {
                             }
                         }
                     }
-                } else if !ctx.egui_wants_keyboard_input() {
+                } else if !wants_kb {
                     if input.key_pressed(egui::Key::Escape) {
                         close_window_req = true;
                     }
